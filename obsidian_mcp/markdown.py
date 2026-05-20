@@ -206,6 +206,48 @@ def find_section_bounds(
     }
 
 
+def prepare_section_replacement(bounds: dict, new_content: str) -> dict:
+    """Build a hierarchy-safe replacement block for a matched Markdown section."""
+    if bounds["heading_level"] == 1:
+        return {
+            "ok": False,
+            "error": (
+                "Refusing to replace an H1 section because it spans until the next H1 or end of file. "
+                "Use a lower-level heading or an explicit whole-note overwrite instead."
+            ),
+            "resolved_heading": bounds["resolved_heading"],
+            "heading_level": bounds["heading_level"],
+        }
+
+    replacement = new_content.strip("\n")
+    replacement_first_line = replacement.splitlines()[0] if replacement else ""
+    parsed_first_line = parse_markdown_heading(replacement_first_line)
+
+    if parsed_first_line:
+        first_level, first_title = parsed_first_line
+        _, resolved_title = parse_heading_query(bounds["resolved_heading"])
+        first_title_normalized = normalize_search_text(first_title)
+
+        if first_level == bounds["heading_level"] and first_title_normalized == resolved_title:
+            return {"ok": True, "replacement": replacement, "replacement_included_heading": True}
+
+        if first_level <= bounds["heading_level"]:
+            return {
+                "ok": False,
+                "error": (
+                    "Refusing replacement because new_content starts with a heading that would close or replace "
+                    "the target section. Start with body text, use the exact same section heading, or nest "
+                    "subheadings below the target heading."
+                ),
+                "resolved_heading": bounds["resolved_heading"],
+                "heading_level": bounds["heading_level"],
+                "replacement_first_heading": replacement_first_line.strip(),
+            }
+
+    replacement = f"{bounds['resolved_heading']}\n\n{replacement}".rstrip("\n")
+    return {"ok": True, "replacement": replacement, "replacement_included_heading": False}
+
+
 def split_frontmatter_block(text: str) -> tuple[list[str], list[str], bool]:
     lines = text.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":

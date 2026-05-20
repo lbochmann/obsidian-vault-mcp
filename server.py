@@ -16,7 +16,7 @@ from obsidian_mcp.markdown import (
     join_markdown_parts,
     normalize_search_text,
     parse_heading_query,
-    parse_markdown_heading,
+    prepare_section_replacement,
     split_frontmatter_block,
     update_frontmatter_content,
 )
@@ -836,11 +836,22 @@ def replace_section(filepath: str, heading: str, new_content: str, heading_fuzzy
     if not bounds["ok"]:
         return tracked_error("tool", "replace_section", started_at, request_args, bounds, meta=meta)
 
-    replacement = new_content.strip("\n")
-    replacement_first_line = replacement.splitlines()[0] if replacement else ""
-    if not parse_markdown_heading(replacement_first_line):
-        replacement = f"{bounds['resolved_heading']}\n\n{replacement}".rstrip("\n")
+    prepared_replacement = prepare_section_replacement(bounds, new_content)
+    if not prepared_replacement["ok"]:
+        return tracked_error(
+            "tool",
+            "replace_section",
+            started_at,
+            request_args,
+            {"ok": False, "requested_heading": heading, **prepared_replacement},
+            meta=meta | {
+                "heading_level": bounds["heading_level"],
+                "match_strategy": bounds["match_strategy"],
+                "replacement_refused": True,
+            },
+        )
 
+    replacement = prepared_replacement["replacement"]
     updated_content = join_markdown_parts("".join(lines[:bounds["start"]]), replacement, "".join(lines[bounds["end"]:]))
     write_text_file(target_file, updated_content)
 
@@ -860,6 +871,7 @@ def replace_section(filepath: str, heading: str, new_content: str, heading_fuzzy
             "match_confidence": bounds["match_confidence"],
             "replaced_line_range": [bounds["start"] + 1, bounds["end"]],
             "content_chars": len(new_content),
+            "replacement_included_heading": prepared_replacement["replacement_included_heading"],
         },
         meta=meta | {
             "heading_level": bounds["heading_level"],

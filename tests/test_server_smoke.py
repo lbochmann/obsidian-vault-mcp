@@ -215,6 +215,90 @@ class NoteEditingToolTests(unittest.TestCase):
             self.assertIn("## Changelog / History\n\n- New\n\n## Tail\nDone.\n", updated)
             self.assertIn("Intro.", updated)
 
+    def test_replace_section_refuses_h1_to_avoid_whole_note_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            note_path = vault_path / "Note.md"
+            original = (
+                "# Note\n\n"
+                "Intro.\n\n"
+                "## Trade History\n"
+                "- Old\n\n"
+                "## Next\n"
+                "Still here.\n"
+            )
+            note_path.write_text(original, encoding="utf-8")
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path):
+                response = json.loads(server.replace_section("Note", "# Note", "Replacement"))
+
+            self.assertFalse(response["ok"])
+            self.assertIn("Refusing to replace an H1 section", response["error"])
+            self.assertEqual(note_path.read_text(encoding="utf-8"), original)
+
+    def test_replace_section_keeps_child_heading_body_inside_target_section(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            note_path = vault_path / "Note.md"
+            note_path.write_text(
+                "# Note\n\n"
+                "Intro.\n\n"
+                "## Trade History\n"
+                "- Old\n\n"
+                "## Next\n"
+                "Still here.\n",
+                encoding="utf-8",
+            )
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path):
+                response = json.loads(
+                    server.replace_section(
+                        "Note",
+                        "## Trade History",
+                        "### 2026-05-20\n- Replaced.",
+                    )
+                )
+
+            updated = note_path.read_text(encoding="utf-8")
+            self.assertTrue(response["ok"])
+            self.assertLess(updated.index("Intro."), updated.index("## Trade History"))
+            self.assertLess(updated.index("## Trade History"), updated.index("### 2026-05-20"))
+            self.assertLess(updated.index("### 2026-05-20"), updated.index("## Next"))
+            self.assertIn("## Trade History\n\n### 2026-05-20\n- Replaced.\n\n## Next", updated)
+
+    def test_replace_section_refuses_replacement_that_starts_with_sibling_or_parent_heading(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            note_path = vault_path / "Note.md"
+            original = (
+                "# Note\n\n"
+                "Intro.\n\n"
+                "## Trade History\n"
+                "- Old\n\n"
+                "## Next\n"
+                "Still here.\n"
+            )
+            note_path.write_text(original, encoding="utf-8")
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path):
+                sibling_response = json.loads(
+                    server.replace_section("Note", "## Trade History", "## Other\n- Wrong section.")
+                )
+                parent_response = json.loads(
+                    server.replace_section("Note", "## Trade History", "# Trade History\n- Wrong level.")
+                )
+
+            self.assertFalse(sibling_response["ok"])
+            self.assertFalse(parent_response["ok"])
+            self.assertIn("would close or replace the target section", sibling_response["error"])
+            self.assertEqual(note_path.read_text(encoding="utf-8"), original)
+
     def test_update_frontmatter_creates_block_when_missing(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             vault_path = Path(tmp_dir)
