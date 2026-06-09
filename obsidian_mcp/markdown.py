@@ -3,7 +3,9 @@ import re
 from difflib import SequenceMatcher
 
 
-HEADING_PATTERN = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
+# Up to three leading spaces is still a heading per CommonMark; four or more is code.
+HEADING_PATTERN = re.compile(r"^ {0,3}(#{1,6})\s+(.*\S)\s*$")
+FENCE_TOGGLE_PATTERN = re.compile(r"^ {0,3}(```|~~~)")
 
 
 def normalize_search_text(text: str) -> str:
@@ -11,12 +13,29 @@ def normalize_search_text(text: str) -> str:
 
 
 def parse_markdown_heading(line: str) -> tuple[int, str] | None:
-    match = HEADING_PATTERN.match(line.strip())
+    match = HEADING_PATTERN.match(line)
     if not match:
         return None
     level = len(match.group(1))
     title = match.group(2).strip()
     return level, title
+
+
+def collect_heading_entries(lines: list[str]) -> list[dict]:
+    """Collect headings while skipping fenced code blocks, so `# comments` in code never count."""
+    entries = []
+    in_fenced_block = False
+    for idx, line in enumerate(lines):
+        if FENCE_TOGGLE_PATTERN.match(line):
+            in_fenced_block = not in_fenced_block
+            continue
+        if in_fenced_block:
+            continue
+        parsed_heading = parse_markdown_heading(line)
+        if parsed_heading:
+            level, title = parsed_heading
+            entries.append({"index": idx, "level": level, "title": title, "line": line})
+    return entries
 
 
 def parse_heading_query(heading: str) -> tuple[int | None, str]:
@@ -65,10 +84,10 @@ def join_markdown_parts(before: str, content: str, after: str) -> str:
 
 def extract_frontmatter(text: str) -> dict[str, str]:
     """Parses a minimal YAML-style frontmatter block for simple string and list fields."""
-    if not text.startswith("---\n"):
+    lines = text.splitlines()
+    if not lines or lines[0].lstrip("\ufeff").strip() != "---":
         return {}
 
-    lines = text.splitlines()
     frontmatter: dict[str, str] = {}
     for line in lines[1:]:
         if line.strip() == "---":
@@ -81,35 +100,23 @@ def extract_frontmatter(text: str) -> dict[str, str]:
 
 
 def collect_available_headings(lines: list[str]) -> list[str]:
-    headings = []
-    for line in lines:
-        parsed_heading = parse_markdown_heading(line)
-        if parsed_heading:
-            level, title = parsed_heading
-            headings.append(f"{'#' * level} {title}")
-    return headings
+    return [f"{'#' * entry['level']} {entry['title']}" for entry in collect_heading_entries(lines)]
 
 
 def find_best_heading_match(
-    lines: list[str],
+    heading_entries: list[dict],
     target_heading: str,
     requested_level: int | None,
-) -> tuple[int | None, int | None, str | None, float]:
+) -> tuple[dict | None, float]:
     """Return the closest heading match when the caller enables fuzzy resolution."""
-    best_index = None
-    best_level = None
-    best_line = None
+    best_entry = None
     best_score = 0.0
 
-    for idx, line in enumerate(lines):
-        parsed_heading = parse_markdown_heading(line)
-        if not parsed_heading:
-            continue
-        current_level, current_title = parsed_heading
-        if requested_level is not None and current_level != requested_level:
+    for entry in heading_entries:
+        if requested_level is not None and entry["level"] != requested_level:
             continue
 
-        normalized_title = normalize_search_text(current_title)
+        normalized_title = normalize_search_text(entry["title"])
         if not normalized_title:
             continue
 
@@ -118,22 +125,17 @@ def find_best_heading_match(
             score += 0.2
 
         if score > best_score:
-            best_index = idx
-            best_level = current_level
-            best_line = line
+            best_entry = entry
             best_score = score
 
-    return best_index, best_level, best_line, min(best_score, 1.0)
+    return best_entry, min(best_score, 1.0)
 
 
-def section_end_index(lines: list[str], start_index: int, matched_level: int) -> int:
-    for idx in range(start_index + 1, len(lines)):
-        parsed_heading = parse_markdown_heading(lines[idx])
-        if parsed_heading:
-            current_level, _ = parsed_heading
-            if current_level <= matched_level:
-                return idx
-    return len(lines)
+def section_end_index(heading_entries: list[dict], start_index: int, matched_level: int, total_lines: int) -> int:
+    for entry in heading_entries:
+        if entry["index"] > start_index and entry["level"] <= matched_level:
+            return entry["index"]
+    return total_lines
 
 
 def find_section_bounds(
@@ -143,7 +145,8 @@ def find_section_bounds(
     heading_fuzzy: bool = False,
 ) -> dict:
     requested_level, target_heading = parse_heading_query(heading)
-    available_headings = collect_available_headings(lines)
+    heading_entries = collect_heading_entries(lines)
+    available_headings = [f"{'#' * entry['level']} {entry['title']}" for entry in heading_entries]
 
     if not target_heading:
         return {
@@ -152,16 +155,12 @@ def find_section_bounds(
             "available_headings": available_headings,
         }
 
-    exact_matches = []
-    for idx, line in enumerate(lines):
-        parsed_heading = parse_markdown_heading(line)
-        if not parsed_heading:
-            continue
-
-        current_level, current_title = parsed_heading
-        current_heading = normalize_search_text(current_title)
-        if current_heading == target_heading and (requested_level is None or current_level == requested_level):
-            exact_matches.append((idx, current_level, line))
+    exact_matches = [
+        entry
+        for entry in heading_entries
+        if normalize_search_text(entry["title"]) == target_heading
+        and (requested_level is None or entry["level"] == requested_level)
+    ]
 
     if len(exact_matches) > 1:
         return {
@@ -173,26 +172,26 @@ def find_section_bounds(
         }
 
     if exact_matches:
-        start_index, matched_level, heading_line = exact_matches[0]
+        matched = exact_matches[0]
         return {
             "ok": True,
-            "start": start_index,
-            "end": section_end_index(lines, start_index, matched_level),
-            "heading_level": matched_level,
-            "resolved_heading": heading_line.strip(),
+            "start": matched["index"],
+            "end": section_end_index(heading_entries, matched["index"], matched["level"], len(lines)),
+            "heading_level": matched["level"],
+            "resolved_heading": matched["line"].strip(),
             "match_strategy": "exact",
             "match_confidence": 1.0,
         }
 
     if heading_fuzzy:
-        best_index, best_level, best_line, best_score = find_best_heading_match(lines, target_heading, requested_level)
-        if best_index is not None and best_level is not None and best_line is not None and best_score >= 0.72:
+        best_entry, best_score = find_best_heading_match(heading_entries, target_heading, requested_level)
+        if best_entry is not None and best_score >= 0.72:
             return {
                 "ok": True,
-                "start": best_index,
-                "end": section_end_index(lines, best_index, best_level),
-                "heading_level": best_level,
-                "resolved_heading": best_line.strip(),
+                "start": best_entry["index"],
+                "end": section_end_index(heading_entries, best_entry["index"], best_entry["level"], len(lines)),
+                "heading_level": best_entry["level"],
+                "resolved_heading": best_entry["line"].strip(),
                 "match_strategy": "fuzzy",
                 "match_confidence": round(best_score, 4),
             }
@@ -250,7 +249,7 @@ def prepare_section_replacement(bounds: dict, new_content: str) -> dict:
 
 def split_frontmatter_block(text: str) -> tuple[list[str], list[str], bool]:
     lines = text.splitlines(keepends=True)
-    if not lines or lines[0].strip() != "---":
+    if not lines or lines[0].lstrip("\ufeff").strip() != "---":
         return [], lines, False
 
     for idx in range(1, len(lines)):
@@ -275,15 +274,28 @@ def format_frontmatter_value(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def collect_frontmatter_key_spans(frontmatter_lines: list[str]) -> dict[str, tuple[int, int]]:
+    """Map each top-level key to its full line span, including indented or block-list continuation lines."""
+    spans: dict[str, tuple[int, int]] = {}
+    current_key = None
+    current_start = 0
+
+    for idx, line in enumerate(frontmatter_lines):
+        match = re.match(r"^([A-Za-z0-9_-]+):", line)
+        if match:
+            if current_key is not None:
+                spans[current_key] = (current_start, idx)
+            current_key = match.group(1)
+            current_start = idx
+
+    if current_key is not None:
+        spans[current_key] = (current_start, len(frontmatter_lines))
+    return spans
+
+
 def update_frontmatter_content(text: str, updates: dict) -> str:
     frontmatter_lines, body_lines, has_frontmatter = split_frontmatter_block(text)
     mutable_lines = list(frontmatter_lines)
-    key_to_index = {}
-
-    for idx, line in enumerate(mutable_lines):
-        match = re.match(r"^([A-Za-z0-9_-]+):", line)
-        if match:
-            key_to_index[match.group(1)] = idx
 
     for key, value in updates.items():
         key_text = str(key).strip()
@@ -291,10 +303,11 @@ def update_frontmatter_content(text: str, updates: dict) -> str:
             raise ValueError(f"Invalid frontmatter key '{key}'.")
 
         rendered_line = f"{key_text}: {format_frontmatter_value(value)}\n"
-        if key_text in key_to_index:
-            mutable_lines[key_to_index[key_text]] = rendered_line
+        key_spans = collect_frontmatter_key_spans(mutable_lines)
+        if key_text in key_spans:
+            start, end = key_spans[key_text]
+            mutable_lines[start:end] = [rendered_line]
         else:
-            key_to_index[key_text] = len(mutable_lines)
             mutable_lines.append(rendered_line)
 
     if not has_frontmatter:

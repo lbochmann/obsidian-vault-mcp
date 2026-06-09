@@ -93,10 +93,38 @@ class SearchAndTelemetryTests(unittest.TestCase):
 
             with patch.object(server, "TRACKER", tracker), \
                  patch.object(server, "VAULT_PATH", Path(tmp_dir)):
-                response = server.read_note("does-not-exist")
+                response = json.loads(server.read_note("does-not-exist"))
 
-            self.assertIn("Error: File 'does-not-exist.md' not found.", response)
+            self.assertFalse(response["ok"])
+            self.assertIn("File 'does-not-exist.md' not found.", response["error"])
             self.assertEqual(tracker.calls[-1]["status"], "error")
+
+    def test_search_vault_rejects_empty_query(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = FakeTracker()
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", Path(tmp_dir)), \
+                 patch.object(server, "IGNORED_FOLDERS", []):
+                response = json.loads(server.search_vault("   "))
+
+            self.assertFalse(response["ok"])
+            self.assertIn("query must not be empty", response["error"])
+
+    def test_read_note_truncates_large_notes_with_hint(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            (vault_path / "Big.md").write_text(
+                "# Big\n" + ("content line\n" * 50), encoding="utf-8"
+            )
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path):
+                response = server.read_note("Big", max_chars=100)
+
+            self.assertIn("TRUNCATED BY MCP SERVER", response)
+            self.assertIn("read_note_section", response)
 
     def test_find_stale_notes_uses_frontmatter_updated_date(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -323,12 +351,144 @@ class NoteEditingToolTests(unittest.TestCase):
 
             with patch.object(server, "TRACKER", tracker), \
                  patch.object(server, "VAULT_PATH", vault_path):
-                blocked = server.write_note("Existing", "# Replacement\n", mode="create_only")
-                appended = server.write_note("Existing", "## Added\n", mode="append")
+                blocked = json.loads(server.write_note("Existing", "# Replacement\n", mode="create_only"))
+                appended = json.loads(server.write_note("Existing", "## Added\n", mode="append"))
 
-            self.assertIn("already exists", blocked)
-            self.assertIn("mode: append", appended)
+            self.assertFalse(blocked["ok"])
+            self.assertIn("already exists", blocked["error"])
+            self.assertTrue(appended["ok"])
+            self.assertEqual(appended["mode"], "append")
             self.assertEqual(note_path.read_text(encoding="utf-8"), "# Existing\n\n## Added\n")
+
+    def test_write_note_defaults_to_create_only_and_rejects_invalid_mode(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            note_path = vault_path / "Existing.md"
+            original = "# Existing\n"
+            note_path.write_text(original, encoding="utf-8")
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path):
+                default_blocked = json.loads(server.write_note("Existing", "# Replacement\n"))
+                invalid_mode = json.loads(server.write_note("Existing", "# Replacement\n", mode="upsert"))
+
+            self.assertFalse(default_blocked["ok"])
+            self.assertFalse(invalid_mode["ok"])
+            self.assertIn("Invalid mode 'upsert'", invalid_mode["error"])
+            self.assertEqual(note_path.read_text(encoding="utf-8"), original)
+
+    def test_destructive_writes_create_backups(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            note_path = vault_path / "Note.md"
+            note_path.write_text("# Note\n\n## Section\n- Old\n", encoding="utf-8")
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path), \
+                 patch.object(server, "BACKUP_ENABLED", True), \
+                 patch.object(server, "BACKUP_KEEP", 5):
+                response = json.loads(server.replace_section("Note", "## Section", "- New"))
+
+            self.assertTrue(response["ok"])
+            self.assertIsNotNone(response["backup_path"])
+            backup_file_path = vault_path / response["backup_path"]
+            self.assertTrue(backup_file_path.exists())
+            self.assertIn("- Old", backup_file_path.read_text(encoding="utf-8"))
+
+    def test_replace_section_ignores_headings_inside_code_fences(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            note_path = vault_path / "Note.md"
+            note_path.write_text(
+                "# Note\n\n"
+                "## Setup\n\n"
+                "Text before code.\n\n"
+                "```bash\n"
+                "# a bash comment, not a heading\n"
+                "echo hi\n"
+                "```\n\n"
+                "Text after code.\n\n"
+                "## Next\n"
+                "Keep me.\n",
+                encoding="utf-8",
+            )
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path):
+                response = json.loads(server.replace_section("Note", "## Setup", "- Replaced"))
+
+            updated = note_path.read_text(encoding="utf-8")
+            self.assertTrue(response["ok"])
+            self.assertNotIn("Text after code.", updated)
+            self.assertNotIn("bash comment", updated)
+            self.assertIn("## Setup\n\n- Replaced\n\n## Next\nKeep me.\n", updated)
+
+    def test_get_note_outline_skips_code_fence_comments(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            (vault_path / "Note.md").write_text(
+                "# Note\n\n```python\n# not a heading\n```\n\n## Real heading\n",
+                encoding="utf-8",
+            )
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path), \
+                 patch.object(server, "privacy_rules", []):
+                response = server.get_note_outline("Note")
+
+            self.assertIn("## Real heading", response)
+            self.assertNotIn("not a heading", response)
+
+    def test_update_frontmatter_replaces_block_list_values_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            note_path = vault_path / "Note.md"
+            note_path.write_text(
+                "---\n"
+                "title: Note\n"
+                "tags:\n"
+                "  - alpha\n"
+                "  - beta\n"
+                "updated: 2026-01-01\n"
+                "---\n\n"
+                "Body.\n",
+                encoding="utf-8",
+            )
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path):
+                response = json.loads(server.update_frontmatter("Note", {"tags": ["x", "y"]}))
+
+            updated = note_path.read_text(encoding="utf-8")
+            self.assertTrue(response["ok"])
+            self.assertNotIn("alpha", updated)
+            self.assertNotIn("beta", updated)
+            self.assertIn('tags: ["x", "y"]\n', updated)
+            self.assertIn("updated: 2026-01-01\n", updated)
+            self.assertIn("Body.", updated)
+
+    def test_insert_after_heading_rejects_invalid_placement(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            note_path = vault_path / "Note.md"
+            original = "# Note\n\n## Section\nBody.\n"
+            note_path.write_text(original, encoding="utf-8")
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path):
+                response = json.loads(
+                    server.insert_after_heading("Note", "## Section", "- X", placement="somewhere")
+                )
+
+            self.assertFalse(response["ok"])
+            self.assertIn("Invalid placement", response["error"])
+            self.assertEqual(note_path.read_text(encoding="utf-8"), original)
 
     def test_find_backlinks_and_move_note_update_wikilinks(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -358,6 +518,23 @@ class NoteEditingToolTests(unittest.TestCase):
             self.assertIn("[[Beta]]", journal)
             self.assertIn("[[Archive/Beta#Details|details]]", journal)
             self.assertIn("Alpha as plain text", journal)
+
+
+class MaskingPolicyTests(unittest.TestCase):
+    def test_masking_mode_is_detected_in_crlf_frontmatter(self):
+        from obsidian_mcp.privacy import get_masking_mode
+
+        crlf_note = "---\r\ntitle: T\r\nmcp_masking: required\r\n---\r\nbody"
+        self.assertEqual(get_masking_mode(crlf_note), "required")
+
+    def test_clear_masking_is_not_honored_in_untrusted_folders(self):
+        from obsidian_mcp.privacy import effective_masking_mode
+
+        note = "---\nmcp_masking: clear\n---\nbody"
+        untrusted = ["00_Inbox", "Clippings"]
+        self.assertEqual(effective_masking_mode(note, "00_Inbox/Imported.md", untrusted), "balanced")
+        self.assertEqual(effective_masking_mode(note, "Clippings/Web.md", untrusted), "balanced")
+        self.assertEqual(effective_masking_mode(note, "04_Knowledge/Trusted.md", untrusted), "clear")
 
 
 class PresidioLanguageTests(unittest.TestCase):

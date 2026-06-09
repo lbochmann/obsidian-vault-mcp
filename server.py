@@ -1,16 +1,23 @@
+import logging
 import os
 import re
 import shutil
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
+# stdout carries the MCP JSON-RPC stream, so all diagnostics must go to stderr.
+logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("obsidian-mcp")
+
 from obsidian_mcp import privacy
 from obsidian_mcp.config import load_runtime_config
 from obsidian_mcp.markdown import (
     append_markdown_block,
+    collect_available_headings,
     extract_frontmatter,
     find_section_bounds,
     join_markdown_parts,
@@ -26,6 +33,7 @@ from obsidian_mcp.tool_runtime import (
     tracked_error as tracked_error_with_tracker,
 )
 from obsidian_mcp.vault import (
+    backup_file,
     filepath_matches_filter,
     is_safe_path as vault_is_safe_path,
     iter_markdown_files,
@@ -66,6 +74,9 @@ PRIVACY_PATH = runtime_config["privacy_path"]
 privacy_rules = runtime_config["privacy_rules"]
 NLP_LANGUAGE = runtime_config["nlp_language"]
 PRESIDIO_MODEL = runtime_config["presidio_model"]
+UNTRUSTED_FOLDERS = runtime_config["untrusted_folders"]
+BACKUP_ENABLED = runtime_config["backup_enabled"]
+BACKUP_KEEP = runtime_config["backup_keep"]
 
 privacy.configure_privacy(
     nlp_language=NLP_LANGUAGE,
@@ -169,6 +180,18 @@ def get_masking_mode(text: str) -> str:
     return privacy.get_masking_mode(text)
 
 
+def effective_masking_mode(text: str, rel_path: str) -> str:
+    """Per-note masking mode; 'clear' is never honored for notes in untrusted folders."""
+    return privacy.effective_masking_mode(text, rel_path, UNTRUSTED_FOLDERS)
+
+
+def create_backup(target_file: Path) -> str | None:
+    """Snapshot a note into .mcp-backups before a destructive write; never blocks the write."""
+    if not BACKUP_ENABLED:
+        return None
+    return backup_file(VAULT_PATH, target_file, keep=BACKUP_KEEP)
+
+
 def apply_deep_masking(text: str, masking_mode: str = "balanced") -> str:
     """Applies masking with per-note policy control for technical versus sensitive content."""
     if masking_mode == "clear":
@@ -190,12 +213,12 @@ def apply_deep_masking(text: str, masking_mode: str = "balanced") -> str:
                 anonymized_result = anonymizer.anonymize(text=protected_text, analyzer_results=results)
                 protected_text = anonymized_result.text
         except Exception as e:
-            print(f"Warning: Presidio deep masking failed: {e}")
+            logger.warning("Presidio deep masking failed: %s", e)
 
     return privacy.restore_special_segments(protected_text, protected_segments)
 
 
-def build_search_snippet(lines: list[str], match_index: int, context_lines: int) -> tuple[str, int, int]:
+def build_search_snippet(lines: list[str], match_index: int, context_lines: int, masking_mode: str) -> tuple[str, int, int]:
     start_line = max(match_index - max(context_lines, 0), 0)
     end_line = min(match_index + max(context_lines, 0) + 1, len(lines))
     snippet_lines = []
@@ -205,7 +228,7 @@ def build_search_snippet(lines: list[str], match_index: int, context_lines: int)
         snippet_lines.append(f"{prefix} {lines[idx].strip()}")
 
     snippet_text = "\n".join(snippet_lines)
-    return apply_masking(snippet_text), start_line + 1, end_line
+    return apply_deep_masking(snippet_text, masking_mode=masking_mode), start_line + 1, end_line
 
 
 @mcp.tool()
@@ -221,7 +244,7 @@ def list_notes(directory: str = "") -> str:
             "list_notes",
             started_at,
             {"directory": directory},
-            f"Error: Path '{directory}' does not exist or is invalid.",
+            {"ok": False, "error": f"Path '{directory}' does not exist or is invalid."},
             meta=meta,
             status="error",
         )
@@ -303,8 +326,9 @@ def get_vault_structure(max_depth: int = 2) -> str:
 
 
 @mcp.tool()
-def read_note(filepath: str) -> str:
-    """Reads the content of a specific Markdown file."""
+def read_note(filepath: str, max_chars: int = 20000) -> str:
+    """Reads the content of a specific Markdown file. Large notes are truncated at max_chars
+    (0 disables truncation); prefer get_note_outline + read_note_section for long notes."""
     started_at = time.perf_counter()
     filepath, target_file = resolve_markdown_target(filepath)
     meta = {"filepath_ref": TRACKER.path_ref(filepath)}
@@ -315,13 +339,30 @@ def read_note(filepath: str) -> str:
             "read_note",
             started_at,
             {"filepath": filepath},
-            f"Error: File '{filepath}' not found.",
+            {"ok": False, "error": f"File '{filepath}' not found."},
             meta=meta,
         )
 
     content = read_text_file(target_file)
-    masking_mode = get_masking_mode(content)
-    masked_content = apply_deep_masking(content, masking_mode=masking_mode)
+    masking_mode = effective_masking_mode(content, filepath)
+
+    truncated = False
+    returned_content = content
+    if max_chars > 0 and len(content) > max_chars:
+        cut = content.rfind("\n", 0, max_chars)
+        if cut <= 0:
+            cut = max_chars
+        returned_content = content[:cut]
+        truncated = True
+
+    masked_content = apply_deep_masking(returned_content, masking_mode=masking_mode)
+    if truncated:
+        masked_content += (
+            f"\n\n> [!NOTE] TRUNCATED BY MCP SERVER\n"
+            f"> This note has {len(content)} characters; only the first {len(returned_content)} were returned. "
+            f"Use get_note_outline and read_note_section to read the remaining sections token-efficiently, "
+            f"or call read_note with a higher max_chars value.\n"
+        )
 
     analyzer, _ = get_presidio_engines()
     if not analyzer and masking_mode != "clear":
@@ -345,6 +386,8 @@ def read_note(filepath: str) -> str:
             "presidio_available": bool(analyzer),
             "masking_mode": masking_mode,
             "nlp_language": NLP_LANGUAGE,
+            "truncated": truncated,
+            "max_chars": max_chars,
         },
     )
 
@@ -356,13 +399,26 @@ def search_vault(
     context_lines: int = 1,
     filepath_filter: str = "",
     filepath_filter_mode: str = "prefix",
+    max_results: int = 20,
 ) -> str:
     """Searches note contents and filenames and returns structured match data."""
     started_at = time.perf_counter()
     query_raw = query
-    query = query.lower()
+    query = query.strip().lower()
     filepath_filter_normalized = normalize_filepath_filter(filepath_filter)
     normalized_filter_mode = normalize_filepath_filter_mode(filepath_filter_mode)
+    max_results = min(max(max_results, 1), 100)
+
+    if not query:
+        return tracked_error(
+            "tool",
+            "search_vault",
+            started_at,
+            {"query": query_raw},
+            {"ok": False, "error": "query must not be empty."},
+            meta={"query_length": 0},
+        )
+
     results = []
     matched_file_count = 0
     baseline_result_tokens = 0
@@ -381,10 +437,13 @@ def search_vault(
 
             filename_matched = include_filenames and query in rel_path_lower
             content_matches = []
+            file_masking_mode = None
 
             for i, line in enumerate(lines):
                 if query in line.lower():
-                    snippet_masked, start_line, end_line = build_search_snippet(lines, i, context_lines)
+                    if file_masking_mode is None:
+                        file_masking_mode = effective_masking_mode(content, rel_path)
+                    snippet_masked, start_line, end_line = build_search_snippet(lines, i, context_lines, file_masking_mode)
                     content_matches.append(
                         {
                             "file": rel_path,
@@ -427,6 +486,7 @@ def search_vault(
         "context_lines": context_lines,
         "filepath_filter": filepath_filter,
         "filepath_filter_mode": filepath_filter_mode,
+        "max_results": max_results,
     }
     base_payload = {
         "ok": True,
@@ -466,7 +526,6 @@ def search_vault(
             baseline_result_tokens=0,
         )
 
-    max_results = 20
     truncated_results = results[:max_results]
     result = base_payload | {
         "matched_file_count": matched_file_count,
@@ -510,12 +569,14 @@ def get_note_outline(filepath: str) -> str:
             "get_note_outline",
             started_at,
             {"filepath": filepath},
-            f"Error: File '{filepath}' not found.",
+            {"ok": False, "error": f"File '{filepath}' not found."},
             meta=meta,
         )
 
-    lines = target_file.read_text(encoding="utf-8").splitlines(keepends=True)
-    outline = [line.strip() for line in lines if line.startswith("#")]
+    content = read_text_file(target_file)
+    lines = content.splitlines(keepends=True)
+    masking_mode = effective_masking_mode(content, filepath)
+    outline = collect_available_headings(lines)
 
     if not outline:
         return finalize_tracked_call(
@@ -528,7 +589,14 @@ def get_note_outline(filepath: str) -> str:
             baseline_result_tokens=TRACKER.count_tokens("".join(lines)),
         )
 
-    result = "Note Outline:\n" + "\n".join(outline)
+    # Headings are short fragments where NLP NER produces false positives, so the outline
+    # only gets the regex layer unless the note explicitly requires full masking.
+    outline_text = "\n".join(outline)
+    if masking_mode == "required":
+        outline_text = apply_deep_masking(outline_text, masking_mode="required")
+    elif masking_mode != "clear":
+        outline_text = apply_masking(outline_text)
+    result = "Note Outline:\n" + outline_text
     return finalize_tracked_call(
         "tool",
         "get_note_outline",
@@ -537,6 +605,7 @@ def get_note_outline(filepath: str) -> str:
         result,
         meta=meta | {
             "header_count": len(outline),
+            "masking_mode": masking_mode,
             "baseline_strategy": "full_note_raw",
         },
         baseline_result_tokens=TRACKER.count_tokens("".join(lines)),
@@ -576,9 +645,9 @@ def read_note_section(
             meta=meta,
         )
 
-    lines = target_file.read_text(encoding="utf-8").splitlines(keepends=True)
-    file_content = "".join(lines)
-    masking_mode = get_masking_mode(file_content)
+    file_content = read_text_file(target_file)
+    lines = file_content.splitlines(keepends=True)
+    masking_mode = effective_masking_mode(file_content, filepath)
     requested_level, _ = parse_heading_query(heading)
     bounds = find_section_bounds(lines, heading, heading_fuzzy=heading_fuzzy)
 
@@ -710,6 +779,7 @@ def append_to_note(filepath: str, content: str) -> str:
 
     existing_content = read_text_file(target_file)
     updated_content = append_markdown_block(existing_content, content)
+    backup_path = create_backup(target_file)
     write_text_file(target_file, updated_content)
 
     return finalize_tracked_call(
@@ -724,6 +794,7 @@ def append_to_note(filepath: str, content: str) -> str:
             "content_chars": len(content),
             "source_chars": len(existing_content),
             "result_chars": len(updated_content),
+            "backup_path": backup_path,
         },
         meta=meta | {"source_chars": len(existing_content), "result_chars": len(updated_content)},
     )
@@ -741,8 +812,6 @@ def insert_after_heading(
     started_at = time.perf_counter()
     filepath, target_file = resolve_markdown_target(filepath)
     normalized_placement = placement.strip().lower()
-    if normalized_placement not in VALID_INSERT_PLACEMENTS:
-        normalized_placement = "end_of_section"
 
     request_args = {
         "filepath": filepath,
@@ -751,6 +820,19 @@ def insert_after_heading(
         "placement": placement,
         "heading_fuzzy": heading_fuzzy,
     }
+
+    if normalized_placement not in VALID_INSERT_PLACEMENTS:
+        return tracked_error(
+            "tool",
+            "insert_after_heading",
+            started_at,
+            request_args,
+            {
+                "ok": False,
+                "error": f"Invalid placement '{placement}'. Valid values: {sorted(VALID_INSERT_PLACEMENTS)}.",
+            },
+            meta={"filepath_ref": TRACKER.path_ref(filepath)},
+        )
     meta = {
         "filepath_ref": TRACKER.path_ref(filepath),
         "heading_query_ref": TRACKER.path_ref(normalize_search_text(heading)),
@@ -775,6 +857,7 @@ def insert_after_heading(
 
     insert_index = bounds["start"] + 1 if normalized_placement == "after_heading" else bounds["end"]
     updated_content = join_markdown_parts("".join(lines[:insert_index]), content, "".join(lines[insert_index:]))
+    backup_path = create_backup(target_file)
     write_text_file(target_file, updated_content)
 
     return finalize_tracked_call(
@@ -794,6 +877,7 @@ def insert_after_heading(
             "placement": normalized_placement,
             "insert_line": insert_index + 1,
             "content_chars": len(content),
+            "backup_path": backup_path,
         },
         meta=meta | {
             "heading_level": bounds["heading_level"],
@@ -853,6 +937,7 @@ def replace_section(filepath: str, heading: str, new_content: str, heading_fuzzy
 
     replacement = prepared_replacement["replacement"]
     updated_content = join_markdown_parts("".join(lines[:bounds["start"]]), replacement, "".join(lines[bounds["end"]:]))
+    backup_path = create_backup(target_file)
     write_text_file(target_file, updated_content)
 
     return finalize_tracked_call(
@@ -872,6 +957,7 @@ def replace_section(filepath: str, heading: str, new_content: str, heading_fuzzy
             "replaced_line_range": [bounds["start"] + 1, bounds["end"]],
             "content_chars": len(new_content),
             "replacement_included_heading": prepared_replacement["replacement_included_heading"],
+            "backup_path": backup_path,
         },
         meta=meta | {
             "heading_level": bounds["heading_level"],
@@ -925,6 +1011,7 @@ def update_frontmatter(filepath: str, updates: dict) -> str:
             meta=meta,
         )
 
+    backup_path = create_backup(target_file)
     write_text_file(target_file, updated_content)
 
     return finalize_tracked_call(
@@ -938,20 +1025,37 @@ def update_frontmatter(filepath: str, updates: dict) -> str:
             "operation": "update_frontmatter",
             "updated_keys": sorted(str(key) for key in updates.keys()),
             "frontmatter_created": not bool(split_frontmatter_block(existing_content)[2]),
+            "backup_path": backup_path,
         },
         meta=meta,
     )
 
 
 @mcp.tool()
-def write_note(filepath: str, content: str, mode: str = "overwrite") -> str:
-    """Creates, overwrites, or appends to a Markdown note. Use create_only when overwrites would be unsafe."""
+def write_note(filepath: str, content: str, mode: str = "create_only") -> str:
+    """Creates a new Markdown note (default mode: create_only). Pass mode='overwrite' only for an
+    intentional whole-file replacement, or mode='append' to add to the end. For modifying existing
+    notes, prefer the surgical tools (append_to_note, insert_after_heading, replace_section,
+    update_frontmatter)."""
     started_at = time.perf_counter()
     filepath, target_file = resolve_markdown_target(filepath)
     normalized_mode = mode.strip().lower()
-    if normalized_mode not in VALID_WRITE_MODES:
-        normalized_mode = "overwrite"
+    request_args = {"filepath": filepath, "content": content, "mode": mode}
     meta = {"filepath_ref": TRACKER.path_ref(filepath), "content_chars": len(content), "mode": normalized_mode}
+
+    if normalized_mode not in VALID_WRITE_MODES:
+        return tracked_error(
+            "tool",
+            "write_note",
+            started_at,
+            request_args,
+            {
+                "ok": False,
+                "error": f"Invalid mode '{mode}'. Valid values: {sorted(VALID_WRITE_MODES)}. "
+                         "Refusing to guess a mode because overwrite is destructive.",
+            },
+            meta=meta,
+        )
 
     validation_error = validate_markdown_write_target(filepath, target_file)
     if validation_error:
@@ -959,8 +1063,8 @@ def write_note(filepath: str, content: str, mode: str = "overwrite") -> str:
             "tool",
             "write_note",
             started_at,
-            {"filepath": filepath, "content": content, "mode": mode},
-            validation_error,
+            request_args,
+            {"ok": False, "error": validation_error},
             meta=meta,
         )
 
@@ -969,24 +1073,38 @@ def write_note(filepath: str, content: str, mode: str = "overwrite") -> str:
             "tool",
             "write_note",
             started_at,
-            {"filepath": filepath, "content": content, "mode": mode},
-            f"Error: File '{filepath}' already exists. Use mode='overwrite' or a surgical edit tool if you intend to modify it.",
+            request_args,
+            {
+                "ok": False,
+                "error": f"File '{filepath}' already exists. Use a surgical edit tool to modify it, "
+                         "or mode='overwrite' for an intentional whole-file replacement.",
+            },
             meta=meta,
         )
 
-    if normalized_mode == "append" and target_file.exists():
+    existed_before = target_file.exists()
+    if normalized_mode == "append" and existed_before:
         final_content = append_markdown_block(read_text_file(target_file), content)
     else:
         final_content = content
 
+    backup_path = create_backup(target_file) if existed_before else None
     write_text_file(target_file, final_content)
 
     return finalize_tracked_call(
         "tool",
         "write_note",
         started_at,
-        {"filepath": filepath, "content": content, "mode": mode},
-        f"Note successfully written: {filepath} (mode: {normalized_mode})",
+        request_args,
+        {
+            "ok": True,
+            "filepath": filepath,
+            "operation": "write_note",
+            "mode": normalized_mode,
+            "created": not existed_before,
+            "content_chars": len(content),
+            "backup_path": backup_path,
+        },
         meta=meta,
     )
 
@@ -1026,6 +1144,8 @@ def find_backlinks(filepath_or_title: str, filepath_filter: str = "", filepath_f
         filepath_filter=filepath_filter_normalized,
         filepath_filter_mode=normalized_filter_mode,
         filepath_matches_filter=filepath_matches_filter,
+        resolve_masking_mode=effective_masking_mode,
+        mask_text=lambda text, mode: apply_deep_masking(text, masking_mode=mode),
     )
     response_payload = {
         "ok": True,
@@ -1121,11 +1241,13 @@ def move_note(source_filepath: str, target_filepath: str, update_links: bool = T
 
     updated_link_files = []
     updated_link_count = 0
+    link_update_errors = []
     if update_links:
         for rel_path, file_path in iter_markdown_files(VAULT_PATH, IGNORED_FOLDERS):
             try:
                 content = read_text_file(file_path)
-            except Exception:
+            except Exception as exc:
+                link_update_errors.append({"file": rel_path, "error_type": type(exc).__name__})
                 continue
 
             replacement_count = 0
@@ -1139,7 +1261,12 @@ def move_note(source_filepath: str, target_filepath: str, update_links: bool = T
 
             updated_content = WIKILINK_CAPTURE_PATTERN.sub(replace_match, content)
             if replacement_count:
-                write_text_file(file_path, updated_content)
+                try:
+                    create_backup(file_path)
+                    write_text_file(file_path, updated_content)
+                except Exception as exc:
+                    link_update_errors.append({"file": rel_path, "error_type": type(exc).__name__})
+                    continue
                 updated_link_files.append(rel_path)
                 updated_link_count += replacement_count
 
@@ -1156,8 +1283,14 @@ def move_note(source_filepath: str, target_filepath: str, update_links: bool = T
             "updated_link_count": updated_link_count,
             "updated_link_file_count": len(updated_link_files),
             "updated_link_files": updated_link_files,
+            "link_update_error_count": len(link_update_errors),
+            "link_update_errors": link_update_errors[:10],
         },
-        meta=meta | {"updated_link_count": updated_link_count, "updated_link_file_count": len(updated_link_files)},
+        meta=meta | {
+            "updated_link_count": updated_link_count,
+            "updated_link_file_count": len(updated_link_files),
+            "link_update_error_count": len(link_update_errors),
+        },
     )
 
 
@@ -1174,7 +1307,7 @@ def archive_note(filepath: str) -> str:
             "archive_note",
             started_at,
             {"filepath": filepath},
-            f"Error: File '{filepath}' not found or invalid path.",
+            {"ok": False, "error": f"File '{filepath}' not found or invalid path."},
             meta=meta,
         )
 
@@ -1185,7 +1318,10 @@ def archive_note(filepath: str) -> str:
             "archive_note",
             started_at,
             {"filepath": filepath},
-            f"Error: Archiving is only permitted for the '00_Inbox' or 'Clippings' folders to prevent accidental moves. Path was '{rel_path}'.",
+            {
+                "ok": False,
+                "error": f"Archiving is only permitted for the '00_Inbox' or 'Clippings' folders to prevent accidental moves. Path was '{rel_path}'.",
+            },
             meta=meta | {"source_ref": TRACKER.path_ref(rel_path)},
         )
 
@@ -1205,7 +1341,12 @@ def archive_note(filepath: str) -> str:
         "archive_note",
         started_at,
         {"filepath": filepath},
-        f"Success! Note moved from '{rel_path}' to '{os.path.relpath(target_file, VAULT_PATH)}'.",
+        {
+            "ok": True,
+            "operation": "archive_note",
+            "source_filepath": rel_path,
+            "target_filepath": os.path.relpath(target_file, VAULT_PATH),
+        },
         meta=meta | {"source_ref": TRACKER.path_ref(rel_path)},
     )
 
@@ -1303,59 +1444,63 @@ def find_unlinked_mentions(
         in_fenced_block = False
 
         try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                for line_number, line in enumerate(f, start=1):
-                    stripped_line = line.strip()
+            file_content = read_text_file(file_path)
+            file_masking_mode = None
+            for line_number, line in enumerate(file_content.splitlines(), start=1):
+                stripped_line = line.strip()
 
-                    if not frontmatter_checked:
-                        frontmatter_checked = True
-                        if stripped_line == "---":
-                            in_frontmatter = True
+                if not frontmatter_checked:
+                    frontmatter_checked = True
+                    if stripped_line == "---":
+                        in_frontmatter = True
+                        continue
+
+                if in_frontmatter:
+                    if stripped_line == "---":
+                        in_frontmatter = False
+                    continue
+
+                if FENCE_TOGGLE_PATTERN.match(line):
+                    in_fenced_block = not in_fenced_block
+                    continue
+
+                if in_fenced_block:
+                    continue
+
+                sanitized_line = sanitize_line_for_unlinked_mentions(line)
+                if not sanitized_line.strip():
+                    continue
+
+                occupied_ranges: list[tuple[int, int]] = []
+                for entry in candidate_entries:
+                    if entry["normalized_title"] == current_title_normalized:
+                        continue
+
+                    matches = list(entry["pattern"].finditer(sanitized_line))
+                    if not matches:
+                        continue
+
+                    for match in matches:
+                        start, end = match.span()
+                        if any(start < existing_end and end > existing_start for existing_start, existing_end in occupied_ranges):
                             continue
 
-                    if in_frontmatter:
-                        if stripped_line == "---":
-                            in_frontmatter = False
-                        continue
+                        if file_masking_mode is None:
+                            file_masking_mode = effective_masking_mode(file_content, rel_path)
 
-                    if FENCE_TOGGLE_PATTERN.match(line):
-                        in_fenced_block = not in_fenced_block
-                        continue
-
-                    if in_fenced_block:
-                        continue
-
-                    sanitized_line = sanitize_line_for_unlinked_mentions(line)
-                    if not sanitized_line.strip():
-                        continue
-
-                    occupied_ranges: list[tuple[int, int]] = []
-                    for entry in candidate_entries:
-                        if entry["normalized_title"] == current_title_normalized:
-                            continue
-
-                        matches = list(entry["pattern"].finditer(sanitized_line))
-                        if not matches:
-                            continue
-
-                        for match in matches:
-                            start, end = match.span()
-                            if any(start < existing_end and end > existing_start for existing_start, existing_end in occupied_ranges):
-                                continue
-
-                            occupied_ranges.append((start, end))
-                            file_results.append(
-                                {
-                                    "file": rel_path,
-                                    "line": line_number,
-                                    "mention_text": match.group(0),
-                                    "note_title": entry["title"],
-                                    "target_paths": entry["paths"],
-                                    "ambiguous_target": len(entry["paths"]) > 1,
-                                    "snippet_markdown": apply_masking(line.strip()),
-                                }
-                            )
-                            break
+                        occupied_ranges.append((start, end))
+                        file_results.append(
+                            {
+                                "file": rel_path,
+                                "line": line_number,
+                                "mention_text": match.group(0),
+                                "note_title": entry["title"],
+                                "target_paths": entry["paths"],
+                                "ambiguous_target": len(entry["paths"]) > 1,
+                                "snippet_markdown": apply_deep_masking(line.strip(), masking_mode=file_masking_mode),
+                            }
+                        )
+                        break
         except Exception as exc:
             scan_error_count += 1
             if len(scan_errors) < max_scan_errors:
@@ -1508,7 +1653,12 @@ def write_token_usage_report_note(
                 "tool_name": tool_name,
                 "since_call_id": since_call_id,
             },
-            validation_error.replace("Use 'list_notes' or 'search_vault' to find the correct directory.", ""),
+            {
+                "ok": False,
+                "error": validation_error.replace(
+                    "Use 'list_notes' or 'search_vault' to find the correct directory.", ""
+                ).strip(),
+            },
             meta=meta,
         )
 
@@ -1547,4 +1697,12 @@ def write_token_usage_report_note(
 
 
 if __name__ == "__main__":
+    if not VAULT_PATH.is_dir():
+        logger.error(
+            "Configured vault_path '%s' does not exist or is not a directory. "
+            "Copy config.example.json to config.json and set vault_path (config loaded from: %s).",
+            VAULT_PATH,
+            CONFIG_PATH,
+        )
+        sys.exit(1)
     mcp.run()

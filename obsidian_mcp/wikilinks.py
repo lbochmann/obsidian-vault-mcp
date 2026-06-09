@@ -2,8 +2,8 @@ import re
 from pathlib import Path
 
 from .markdown import normalize_search_text
-from .privacy import INLINE_CODE_PATTERN, apply_masking
-from .vault import iter_markdown_files, normalize_markdown_filepath, resolve_vault_target
+from .privacy import INLINE_CODE_PATTERN
+from .vault import iter_markdown_files, normalize_markdown_filepath, read_text_file, resolve_vault_target
 
 
 WIKILINK_PATTERN = re.compile(r"\[\[[^\]]+\]\]")
@@ -130,6 +130,8 @@ def find_wikilink_backlinks(
     filepath_filter: str,
     filepath_filter_mode: str,
     filepath_matches_filter,
+    resolve_masking_mode,
+    mask_text,
 ) -> dict:
     results = []
     matched_file_count = 0
@@ -145,22 +147,23 @@ def find_wikilink_backlinks(
         scanned_file_count += 1
         file_had_match = False
         try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                for line_number, line in enumerate(f, start=1):
-                    for match in WIKILINK_CAPTURE_PATTERN.finditer(line):
-                        if normalize_wikilink_target(match.group(1)) not in target_aliases:
-                            continue
+            content = read_text_file(file_path)
+            masking_mode = resolve_masking_mode(content, rel_path)
+            for line_number, line in enumerate(content.splitlines(), start=1):
+                for match in WIKILINK_CAPTURE_PATTERN.finditer(line):
+                    if normalize_wikilink_target(match.group(1)) not in target_aliases:
+                        continue
 
-                        file_had_match = True
-                        results.append(
-                            {
-                                "file": rel_path,
-                                "line": line_number,
-                                "link_text": match.group(0),
-                                "link_target": match.group(1).split("|", 1)[0].strip(),
-                                "snippet_markdown": apply_masking(line.strip()),
-                            }
-                        )
+                    file_had_match = True
+                    results.append(
+                        {
+                            "file": rel_path,
+                            "line": line_number,
+                            "link_text": match.group(0),
+                            "link_target": match.group(1).split("|", 1)[0].strip(),
+                            "snippet_markdown": mask_text(line.strip(), masking_mode),
+                        }
+                    )
         except Exception as exc:
             scan_error_count += 1
             if len(scan_errors) < max_scan_errors:

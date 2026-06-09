@@ -14,9 +14,15 @@
       "replacement": "[MASKED_IBAN]"
     },
     {
-      "name": "Phone Number",
-      "description": "Masks common international phone number formats.",
-      "pattern": "\\b(?:\\+|00)?(?:49|43|41|1)[ -]?(?:\\d[ -]?){6,14}\\b",
+      "name": "Phone Number (International)",
+      "description": "Masks international phone numbers. Requires a + or 00 prefix so plain numeric IDs and timestamps are not over-masked.",
+      "pattern": "(?:\\+|\\b00)(?:49|43|41|1)[ -]?(?:\\d[ -]?){6,14}\\b",
+      "replacement": "[MASKED_PHONE]"
+    },
+    {
+      "name": "Phone Number (National 0-prefix)",
+      "description": "Masks national numbers starting with 0 (e.g. 0151 2345678). Kept separate from the international rule to limit false positives.",
+      "pattern": "\\b0[1-9](?:[ -]?\\d){7,11}\\b",
       "replacement": "[MASKED_PHONE]"
     },
     {

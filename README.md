@@ -83,7 +83,8 @@ Claude Desktop / any MCP-capable client
 
 Instead of treating the vault like a bag of full documents, the server encourages staged retrieval:
 
-* `search_vault` searches note contents and filenames and can limit search by filepath prefix, substring, or glob
+* `search_vault` searches note contents and filenames, can limit search by filepath prefix, substring, or glob, and caps result size via `max_results`
+* `read_note` truncates very large notes at `max_chars` (default 20000) with a hint to switch to section reads
 * `get_note_outline` exposes structure before content
 * `read_note_section` reads semantically from heading to heading and supports pagination
 * `read_note` remains available as a fallback, not the default
@@ -100,11 +101,22 @@ Existing notes can be updated without rewriting the whole file:
 * `insert_after_heading(filepath, heading, content)` inserts content at the end of a section by default
 * `replace_section(filepath, heading, new_content)` replaces only the matched heading section
 * `update_frontmatter(filepath, updates)` changes YAML keys without touching the body
-* `write_note(filepath, content, mode="create_only" | "overwrite" | "append")` provides overwrite safety for new-note workflows
+* `write_note(filepath, content, mode="create_only" | "overwrite" | "append")` defaults to `create_only`; an invalid mode is rejected instead of silently falling back to a destructive overwrite
 * `move_note(source_filepath, target_filepath, update_links=True)` moves or renames a note and updates unambiguous wikilinks
 
 Use the surgical tools for existing notes. Reserve full `write_note(..., mode="overwrite")`
 for intentional whole-file replacement.
+
+Heading detection is code-fence aware: `# comment` lines inside fenced code blocks are never
+treated as section boundaries by `get_note_outline`, `read_note_section`, `insert_after_heading`,
+or `replace_section`.
+
+### Write Safety
+
+* All file writes are atomic (temp file + rename), so a crash never leaves a half-written note.
+* Before every destructive change (overwrite, append, section replace, frontmatter update, wikilink
+  rewrite during moves), the previous version of the note is copied into `<vault>/.mcp-backups/`.
+  Successful write responses include the `backup_path`. Retention is bounded via `safety.backup_keep`.
 
 ### Filepath Filters
 
@@ -234,6 +246,8 @@ Key settings:
 * `vault_path`: absolute path to your Obsidian vault
 * `ignored_folders`: folders excluded from listing and search
 * `privacy.nlp_language`: Presidio language, currently `de` or `en`
+* `privacy.untrusted_folders`: folders whose notes never get `mcp_masking: clear` honored
+* `safety.backup_enabled` / `safety.backup_keep`: pre-write backups into `<vault>/.mcp-backups/`
 * `telemetry.enabled`: toggle local JSONL usage tracking
 
 ### `privacy_rules.example.json`
@@ -260,6 +274,11 @@ Available modes:
 * `required`: regex masking plus Presidio across the full note
 * `balanced`: regex masking globally, but code/URLs are protected from Presidio
 * `clear`: no masking; the note is returned as-is
+
+`clear` is never honored for notes inside `privacy.untrusted_folders` (default: `00_Inbox`,
+`Clippings`), so imported content such as web clippings cannot opt itself out of masking via
+frontmatter. The per-note mode also applies to search, backlink, and unlinked-mention snippets,
+not just full reads.
 
 ## Telemetry Notes
 

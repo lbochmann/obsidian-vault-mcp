@@ -32,9 +32,14 @@ def load_runtime_config(base_dir: Path) -> dict:
     if nlp_language not in SUPPORTED_PRESIDIO_LANGUAGES:
         nlp_language = "de"
     presidio_model = SUPPORTED_PRESIDIO_LANGUAGES[nlp_language]
+    untrusted_folders = privacy_config.get("untrusted_folders", ["00_Inbox", "Clippings"])
 
     privacy_data, privacy_path = load_json_file(base_dir, "privacy_rules.json", "privacy_rules.example.json")
     privacy_rules = privacy_data.get("rules", [])
+
+    safety_config = config.get("safety", {})
+    backup_enabled = bool(safety_config.get("backup_enabled", True))
+    backup_keep = max(int(safety_config.get("backup_keep", 5)), 0)
 
     return {
         "config": config,
@@ -46,4 +51,7 @@ def load_runtime_config(base_dir: Path) -> dict:
         "privacy_data": privacy_data,
         "privacy_path": privacy_path,
         "privacy_rules": privacy_rules,
+        "untrusted_folders": untrusted_folders,
+        "backup_enabled": backup_enabled,
+        "backup_keep": backup_keep,
     }

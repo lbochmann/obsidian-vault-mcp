@@ -1,6 +1,11 @@
+import logging
 import re
 
 from .markdown import extract_frontmatter
+
+# Never print to stdout: FastMCP uses stdout for the JSON-RPC stream, so stray output
+# corrupts the protocol. Logging goes to stderr instead.
+logger = logging.getLogger("obsidian-mcp")
 
 
 PROTECTED_SEGMENT_TOKEN = "__MCP_PROTECTED_SEGMENT_"
@@ -51,7 +56,7 @@ def get_presidio_engines():
             ANALYZER_ENGINE = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=[NLP_LANGUAGE])
             ANONYMIZER_ENGINE = AnonymizerEngine()
         except Exception as e:
-            print(f"Warning: Presidio initialization failed (missing SpaCy model?): {e}")
+            logger.warning("Presidio initialization failed (missing SpaCy model?): %s", e)
             if NLP_LANGUAGE == "en":
                 try:
                     ANALYZER_ENGINE = AnalyzerEngine()
@@ -105,6 +110,24 @@ def get_masking_mode(text: str) -> str:
     return "balanced"
 
 
+def effective_masking_mode(text: str, rel_path: str, untrusted_folders: list[str]) -> str:
+    """Resolve the per-note masking mode, but never honor 'clear' inside untrusted folders.
+
+    Imported content (web clippings, inbox drops) could carry a hostile
+    'mcp_masking: clear' frontmatter field to bypass masking entirely.
+    """
+    mode = get_masking_mode(text)
+    if mode != "clear":
+        return mode
+
+    normalized = rel_path.replace("\\", "/").lstrip("/")
+    for folder in untrusted_folders:
+        folder_normalized = folder.strip().replace("\\", "/").strip("/")
+        if folder_normalized and (normalized == folder_normalized or normalized.startswith(f"{folder_normalized}/")):
+            return "balanced"
+    return mode
+
+
 def apply_deep_masking(text: str, masking_mode: str = "balanced") -> str:
     """Applies masking with per-note policy control for technical versus sensitive content."""
     if masking_mode == "clear":
@@ -126,6 +149,6 @@ def apply_deep_masking(text: str, masking_mode: str = "balanced") -> str:
                 anonymized_result = anonymizer.anonymize(text=protected_text, analyzer_results=results)
                 protected_text = anonymized_result.text
         except Exception as e:
-            print(f"Warning: Presidio deep masking failed: {e}")
+            logger.warning("Presidio deep masking failed: %s", e)
 
     return restore_special_segments(protected_text, protected_segments)

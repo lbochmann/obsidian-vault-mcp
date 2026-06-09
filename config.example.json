@@ -7,8 +7,17 @@
     ".trash"
   ],
   "privacy": {
-    "_comment": "Choose the language for Presidio NLP masking. Supported values: de, en.",
-    "nlp_language": "de"
+    "_comment": "Choose the language for Presidio NLP masking. Supported values: de, en. Notes in untrusted_folders never have their 'mcp_masking: clear' frontmatter honored, so imported content cannot opt out of masking.",
+    "nlp_language": "de",
+    "untrusted_folders": [
+      "00_Inbox",
+      "Clippings"
+    ]
+  },
+  "safety": {
+    "_comment": "Before any destructive write (overwrite, replace, append, frontmatter update, link rewrite), the previous file version is copied into <vault>/.mcp-backups/. backup_keep limits how many backups are retained per note.",
+    "backup_enabled": true,
+    "backup_keep": 5
   },
   "telemetry": {
     "_comment": "Telemetry is local-only and optional. Enable it when you want to validate token savings and usage patterns.",

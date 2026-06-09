@@ -1,9 +1,20 @@
 import os
+import shutil
+import tempfile
+from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path
+from uuid import uuid4
 
 
 VALID_FILEPATH_FILTER_MODES = {"prefix", "substring", "glob"}
+BACKUP_DIR_NAME = ".mcp-backups"
+
+# Cache file contents keyed by absolute path, validated against mtime/size on every read
+# so external edits (Obsidian, sync clients) are always picked up.
+_CONTENT_CACHE: dict[Path, tuple[int, int, str]] = {}
+_CONTENT_CACHE_MAX_ENTRIES = 4096
+_CONTENT_CACHE_MAX_FILE_BYTES = 1_000_000
 
 
 def normalize_markdown_filepath(filepath: str) -> str:
@@ -53,14 +64,81 @@ def validate_markdown_write_target(vault_path: Path, filepath: str, target_file:
 
 
 def read_text_file(path: Path) -> str:
+    try:
+        stat = path.stat()
+        cache_key: Path | None = path
+        cached = _CONTENT_CACHE.get(path)
+        if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+            return cached[2]
+        if stat.st_size > _CONTENT_CACHE_MAX_FILE_BYTES:
+            cache_key = None
+    except OSError:
+        stat = None
+        cache_key = None
+
     with open(path, "r", encoding="utf-8") as f:
-        return f.read()
+        content = f.read()
+
+    if cache_key is not None and stat is not None:
+        if len(_CONTENT_CACHE) >= _CONTENT_CACHE_MAX_ENTRIES:
+            _CONTENT_CACHE.clear()
+        _CONTENT_CACHE[cache_key] = (stat.st_mtime_ns, stat.st_size, content)
+    return content
 
 
 def write_text_file(path: Path, content: str) -> None:
+    """Write atomically (temp file + rename) so a crash never leaves a half-written note."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
+    fd, temp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(temp_path, path)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+    _CONTENT_CACHE.pop(path, None)
+
+
+def backup_file(vault_path: Path, target_file: Path, *, keep: int = 5) -> str | None:
+    """Copy a note into the vault-local backup folder before a destructive change.
+
+    Returns the vault-relative backup path, or None when the source does not exist
+    or the backup itself failed (the write should still proceed in that case).
+    """
+    if keep <= 0 or not target_file.exists():
+        return None
+
+    try:
+        rel_path = target_file.resolve().relative_to(vault_path.resolve())
+    except ValueError:
+        return None
+
+    backup_dir = vault_path / BACKUP_DIR_NAME / rel_path.parent
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    backup_name = f"{target_file.stem}.{timestamp}_{uuid4().hex[:6]}{target_file.suffix}"
+
+    try:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_path = backup_dir / backup_name
+        shutil.copy2(target_file, backup_path)
+    except OSError:
+        return None
+
+    try:
+        existing = sorted(
+            backup_dir.glob(f"{target_file.stem}.*{target_file.suffix}"),
+            key=lambda p: p.stat().st_mtime_ns,
+        )
+        for stale in existing[:-keep]:
+            stale.unlink()
+    except (OSError, ValueError):
+        pass
+
+    return str(backup_path.relative_to(vault_path))
 
 
 def iter_markdown_files(vault_path: Path, ignored_folders: list[str]) -> list[tuple[str, Path]]:
