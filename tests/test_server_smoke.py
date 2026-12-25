@@ -10,12 +10,12 @@ from unittest.mock import patch
 
 
 def load_server_module():
-    if "mcp.server.fastmcp" not in sys.modules:
+    if "mcp.server.mcpserver" not in sys.modules:
         mcp_module = types.ModuleType("mcp")
         mcp_server_module = types.ModuleType("mcp.server")
-        fastmcp_module = types.ModuleType("mcp.server.fastmcp")
+        mcpserver_module = types.ModuleType("mcp.server.mcpserver")
 
-        class FastMCP:
+        class MCPServer:
             def __init__(self, *_args, **_kwargs):
                 pass
 
@@ -28,13 +28,13 @@ def load_server_module():
             def run(self):
                 return None
 
-        fastmcp_module.FastMCP = FastMCP
+        mcpserver_module.MCPServer = MCPServer
         mcp_module.server = mcp_server_module
-        mcp_server_module.fastmcp = fastmcp_module
+        mcp_server_module.mcpserver = mcpserver_module
 
         sys.modules["mcp"] = mcp_module
         sys.modules["mcp.server"] = mcp_server_module
-        sys.modules["mcp.server.fastmcp"] = fastmcp_module
+        sys.modules["mcp.server.mcpserver"] = mcpserver_module
 
     if "server" in sys.modules:
         return importlib.reload(sys.modules["server"])

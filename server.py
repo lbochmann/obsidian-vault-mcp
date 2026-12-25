@@ -1,13 +1,15 @@
+import functools
 import logging
 import os
 import re
 import shutil
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 # stdout carries the MCP JSON-RPC stream, so all diagnostics must go to stderr.
 logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -88,7 +90,23 @@ PRESIDIO_AVAILABLE = privacy.PRESIDIO_AVAILABLE
 ANALYZER_ENGINE = None
 ANONYMIZER_ENGINE = None
 
-mcp = FastMCP("obsidian-vault-mcp")
+mcp = MCPServer("obsidian-vault-mcp")
+
+# mcp 2.x runs sync handlers on worker threads, so calls can overlap. The vault tools do
+# read-modify-write on files and share lazily built state, so run them one at a time.
+_HANDLER_LOCK = threading.RLock()
+
+
+def serialized(fn):
+    """Run a tool or prompt handler under the global handler lock."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _HANDLER_LOCK:
+            return fn(*args, **kwargs)
+
+    return wrapper
+
 TRACKER = TokenTracker.from_config(
     config=config,
     base_dir=BASE_DIR,
@@ -232,6 +250,7 @@ def build_search_snippet(lines: list[str], match_index: int, context_lines: int,
 
 
 @mcp.tool()
+@serialized
 def list_notes(directory: str = "") -> str:
     """Lists all Markdown files in the Vault or a specific subfolder."""
     started_at = time.perf_counter()
@@ -280,6 +299,7 @@ def list_notes(directory: str = "") -> str:
 
 
 @mcp.tool()
+@serialized
 def get_vault_structure(max_depth: int = 2) -> str:
     """Returns the folder structure (directories only) of the Vault as a tree."""
     started_at = time.perf_counter()
@@ -326,6 +346,7 @@ def get_vault_structure(max_depth: int = 2) -> str:
 
 
 @mcp.tool()
+@serialized
 def read_note(filepath: str, max_chars: int = 20000) -> str:
     """Reads the content of a specific Markdown file. Large notes are truncated at max_chars
     (0 disables truncation); prefer get_note_outline + read_note_section for long notes."""
@@ -393,6 +414,7 @@ def read_note(filepath: str, max_chars: int = 20000) -> str:
 
 
 @mcp.tool()
+@serialized
 def search_vault(
     query: str,
     include_filenames: bool = True,
@@ -557,6 +579,7 @@ def search_vault(
 
 
 @mcp.tool()
+@serialized
 def get_note_outline(filepath: str) -> str:
     """Returns a semantic outline (table of contents) of a Markdown file by extracting its headers."""
     started_at = time.perf_counter()
@@ -613,6 +636,7 @@ def get_note_outline(filepath: str) -> str:
 
 
 @mcp.tool()
+@serialized
 def read_note_section(
     filepath: str,
     heading: str,
@@ -760,6 +784,7 @@ def read_note_section(
 
 
 @mcp.tool()
+@serialized
 def append_to_note(filepath: str, content: str) -> str:
     """Appends Markdown content to the end of an existing note without rewriting the full file."""
     started_at = time.perf_counter()
@@ -801,6 +826,7 @@ def append_to_note(filepath: str, content: str) -> str:
 
 
 @mcp.tool()
+@serialized
 def insert_after_heading(
     filepath: str,
     heading: str,
@@ -888,6 +914,7 @@ def insert_after_heading(
 
 
 @mcp.tool()
+@serialized
 def replace_section(filepath: str, heading: str, new_content: str, heading_fuzzy: bool = False) -> str:
     """Replaces one Markdown section while preserving the rest of the note."""
     started_at = time.perf_counter()
@@ -968,6 +995,7 @@ def replace_section(filepath: str, heading: str, new_content: str, heading_fuzzy
 
 
 @mcp.tool()
+@serialized
 def update_frontmatter(filepath: str, updates: dict) -> str:
     """Updates only YAML frontmatter keys, creating a frontmatter block when needed."""
     started_at = time.perf_counter()
@@ -1032,6 +1060,7 @@ def update_frontmatter(filepath: str, updates: dict) -> str:
 
 
 @mcp.tool()
+@serialized
 def write_note(filepath: str, content: str, mode: str = "create_only") -> str:
     """Creates a new Markdown note (default mode: create_only). Pass mode='overwrite' only for an
     intentional whole-file replacement, or mode='append' to add to the end. For modifying existing
@@ -1110,6 +1139,7 @@ def write_note(filepath: str, content: str, mode: str = "create_only") -> str:
 
 
 @mcp.tool()
+@serialized
 def find_backlinks(filepath_or_title: str, filepath_filter: str = "", filepath_filter_mode: str = "prefix") -> str:
     """Finds notes that contain real Obsidian-style wikilinks to a target note."""
     started_at = time.perf_counter()
@@ -1170,6 +1200,7 @@ def find_backlinks(filepath_or_title: str, filepath_filter: str = "", filepath_f
 
 
 @mcp.tool()
+@serialized
 def move_note(source_filepath: str, target_filepath: str, update_links: bool = True) -> str:
     """Moves or renames a note and optionally updates unambiguous wikilinks to it."""
     started_at = time.perf_counter()
@@ -1295,6 +1326,7 @@ def move_note(source_filepath: str, target_filepath: str, update_links: bool = T
 
 
 @mcp.tool()
+@serialized
 def archive_note(filepath: str) -> str:
     """Moves a processed note from the Inbox or Clippings folder to the Archive folder to keep the workspace clean."""
     started_at = time.perf_counter()
@@ -1352,6 +1384,7 @@ def archive_note(filepath: str) -> str:
 
 
 @mcp.tool()
+@serialized
 def find_stale_notes(days_old: int = 90) -> str:
     """Finds notes that haven't been updated in a given number of days to help review stale content."""
     started_at = time.perf_counter()
@@ -1408,6 +1441,7 @@ def find_stale_notes(days_old: int = 90) -> str:
 
 
 @mcp.tool()
+@serialized
 def find_unlinked_mentions(
     filepath_filter: str = "",
     filepath_filter_mode: str = "prefix",
@@ -1554,6 +1588,7 @@ def find_unlinked_mentions(
 
 
 @mcp.prompt()
+@serialized
 def note_format() -> str:
     """Fetch this formatting template before writing a new note."""
     started_at = time.perf_counter()
@@ -1590,6 +1625,7 @@ def note_format() -> str:
 
 
 @mcp.tool()
+@serialized
 def get_token_usage_report(
     days: int = 30,
     include_prompts: bool = False,
@@ -1628,6 +1664,7 @@ def get_token_usage_report(
 
 
 @mcp.tool()
+@serialized
 def write_token_usage_report_note(
     filepath: str = "00_Inbox/MCP Tool Usage Report.md",
     days: int = 30,

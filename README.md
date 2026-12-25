@@ -173,6 +173,9 @@ Telemetry is optional and local-only. When enabled, it tracks:
 
 ### 1. Create a virtual environment
 
+Requires Python 3.11 or newer and the MCP Python SDK 2.x (`mcp>=2.4.1,<3`); the server uses the
+`MCPServer` API that replaced `FastMCP` in SDK 2.0.
+
 ```bash
 python3 -m venv venv
 source venv/bin/activate

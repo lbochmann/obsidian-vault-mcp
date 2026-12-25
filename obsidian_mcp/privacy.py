@@ -3,7 +3,7 @@ import re
 
 from .markdown import extract_frontmatter
 
-# Never print to stdout: FastMCP uses stdout for the JSON-RPC stream, so stray output
+# Never print to stdout: the MCP server uses stdout for the JSON-RPC stream, so stray output
 # corrupts the protocol. Logging goes to stderr instead.
 logger = logging.getLogger("obsidian-mcp")
 
