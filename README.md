@@ -52,6 +52,12 @@ obsidian-vault-mcp
         |     - archive_note
         |     - find_stale_notes
         |
+        +-- Knowledge / retention tools
+        |     - list_due_notes
+        |     - mark_reviewed
+        |     - get_review_prompt
+        |     - get_vault_health
+        |
         +-- Privacy layer
         |     - regex masking
         |     - optional Presidio NLP masking
@@ -92,6 +98,38 @@ Instead of treating the vault like a bag of full documents, the server encourage
 * `find_unlinked_mentions` surfaces plain-text references to existing note titles that are not yet `[[wikilinks]]`
 
 This is effectively "RAG light" built on deterministic Markdown structure rather than embeddings.
+
+Search results are ranked by retrieval-cue strength before truncation: filename matches
+score highest, then frontmatter `aliases` matches, then heading-line matches, then body
+matches, with a capped term-frequency bonus. `max_results` therefore cuts off the *least*
+relevant hits instead of arbitrary ones.
+
+### Human Retention, Not Just Machine Retrieval
+
+Most AI-PKM setups optimize making knowledge available to the model. This server also
+optimizes the opposite direction: that the human keeps learning. The mechanisms are
+deterministic and frontmatter-driven — no embeddings, no external state:
+
+* **Spaced review scheduler** (spacing effect): notes opt in via frontmatter
+  (`decay: fast|normal|slow`, `last_reviewed`, `review_interval_days`).
+  `list_due_notes` returns what is due today; `mark_reviewed(filepath, outcome)`
+  reschedules with an expanding interval on `solid` recall (×2, capped at 365 days)
+  and a shrinking one on `shaky` recall (×0.4, floor 3 days). Base intervals:
+  fast = 7d, normal = 14d, slow = 45d.
+* **Active recall** (testing effect): `get_review_prompt` deliberately returns only the
+  outline and review metadata — the body is withheld so the user attempts recall first,
+  then sections are revealed via `read_note_section`.
+* **Association health** (spreading activation): `get_vault_health` reports orphan notes,
+  dead wikilinks, hub notes, structural gaps (missing headings/TL;DR/sources), and the
+  review backlog in one deterministic scan.
+* **Linking at encoding time**: `write_note` responses include `link_candidates` —
+  existing note titles mentioned in the new content that are not yet `[[wikilinks]]` —
+  so connections form while the note is written, not months later.
+
+The companion skills add the behavioral layer: **Learn Mode** (default) presents raw
+sourced material and asks the user to write the core summary in their own words before
+the note is created (generation effect); **Auto Mode** on explicit request writes
+directly for archival content.
 
 ### Surgical Note Updates
 
@@ -162,6 +200,10 @@ Telemetry is optional and local-only. When enabled, it tracks:
 * Safer `write_note` modes for create-only, overwrite, and append workflows
 * Backlink discovery and conservative wikilink updates during note moves
 * Deterministic cross-link discovery for note curation
+* Ranked search results (filename > alias > heading > body) instead of arbitrary truncation
+* Spaced-repetition review scheduling and active-recall prompts driven by frontmatter
+* Vault health reporting: orphans, dead wikilinks, hubs, structure gaps, review backlog
+* Link candidate suggestions at note-creation time
 * Optional local telemetry with token estimates and savings reports
 * Regex plus optional Presidio-based masking
 * Per-note masking strategies via frontmatter
@@ -303,6 +345,7 @@ Important caveats:
 ├── server.py
 ├── obsidian_mcp/
 │   ├── config.py
+│   ├── knowledge.py
 │   ├── markdown.py
 │   ├── privacy.py
 │   ├── tool_runtime.py
@@ -324,6 +367,7 @@ Important caveats:
 `server.py` is intentionally kept as the MCP entrypoint and tool orchestration layer.
 Reusable behavior lives in the `obsidian_mcp/` package:
 
+* `knowledge.py`: search ranking weights, spaced-review scheduling, link suggestions, vault health
 * `markdown.py`: headings, sections, frontmatter, and Markdown insertion helpers
 * `vault.py`: safe path handling, file reads/writes, Markdown file iteration, filepath filters
 * `wikilinks.py`: backlink parsing, unlinked mention helpers, wikilink rewrite logic

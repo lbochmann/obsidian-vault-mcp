@@ -5,6 +5,7 @@ created: {DATE}
 updated: {DATE}
 sources: [{SOURCES}]
 mcp_masking: balanced
+decay: normal
 ---
 
 # {TITLE}

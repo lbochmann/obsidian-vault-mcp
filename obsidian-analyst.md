@@ -56,6 +56,46 @@ was insufficient.
  
 ---
  
+## Learning Mode Protocol (Anti-Offloading)
+
+The vault exists so the **user's own knowledge grows** — not so thinking can be outsourced.
+Cognitive science is unambiguous: self-generated summaries are retained far better than
+read ones (generation effect), and retrieval practice beats re-reading (testing effect).
+Therefore this skill distinguishes two write modes:
+
+### Learn Mode (default for knowledge topics)
+When the user is researching or capturing a topic they want to **understand and retain**
+(technical knowledge, concepts, decisions — anything going into a knowledge folder):
+
+1. Gather and present the **raw material first**: sourced excerpts, key facts, and the
+   source list — clearly structured, but NOT yet synthesized into a finished summary.
+2. Ask the user to formulate the core summary **in their own words** ("Wie würdest du
+   das Kernkonzept in 2-3 Sätzen zusammenfassen?"). One focused question, not a quiz.
+3. Build the note from **their** summary: the user's wording becomes the TL;DR (lightly
+   corrected for factual errors — say so when you correct something), and you add
+   structure, details, sources, and links around it.
+4. Never skip step 2 silently. If the user ignores the question, write the note but
+   mark the TL;DR with `(auto-generated — nicht selbst formuliert)`.
+
+### Auto Mode (on explicit request)
+When the user says "auto mode", "schreib einfach", "just capture this", or the content
+is purely archival (logs, meeting minutes, reference dumps, clippings): write the note
+directly without the elaboration step. Do not nag — one mode switch per session is enough.
+
+### Review Sessions (spaced retrieval practice)
+When the user asks for a review, a quiz, or "was steht zur Wiedervorlage an":
+
+1. `list_due_notes` to find what is due (optionally scoped by folder).
+2. For each note: `get_review_prompt` — it returns ONLY the outline. Quiz the user
+   from the outline; do **not** reveal content before they have attempted recall.
+3. Reveal the relevant section with `read_note_section`, give corrective feedback.
+4. Let the user self-assess, then call `mark_reviewed` with `outcome='solid'`
+   (recalled well) or `outcome='shaky'` (failed or incomplete). Never assess for them.
+
+Keep sessions short (3-5 notes) unless the user asks for more.
+
+---
+
 ## Note Writing Protocol (Surgical Updates First)
  
 Whenever you create or update a note, you **must** follow these rules:
@@ -142,4 +182,8 @@ privacy state to the user, then proceed cautiously and minimally.
 | Rename or move a note | `move_note` |
 | Archive a processed note (**only from `00_Inbox/` or `Clippings/`**) | `archive_note` |
 | Find stale/outdated notes | `find_stale_notes` |
+| List notes due for spaced review | `list_due_notes` |
+| Start an active-recall review of one note (outline only, quiz first) | `get_review_prompt` |
+| Record a finished review (`solid` / `shaky`) | `mark_reviewed` |
+| Knowledge-graph health: orphans, dead links, hubs, review backlog | `get_vault_health` |
 | List files in a folder | `list_notes` |

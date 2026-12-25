@@ -520,6 +520,171 @@ class NoteEditingToolTests(unittest.TestCase):
             self.assertIn("Alpha as plain text", journal)
 
 
+class KnowledgeLayerTests(unittest.TestCase):
+    def test_search_vault_ranks_title_and_heading_matches_above_body_matches(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            (vault_path / "Body Only.md").write_text("# Other\nA needle in the body.\n", encoding="utf-8")
+            (vault_path / "Heading Note.md").write_text("# Note\n\n## Needle Concepts\nText.\n", encoding="utf-8")
+            (vault_path / "Needle Guide.md").write_text("# Guide\nAbout the needle.\n", encoding="utf-8")
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path), \
+                 patch.object(server, "IGNORED_FOLDERS", []):
+                response = json.loads(server.search_vault("needle"))
+
+            self.assertTrue(response["ok"])
+            self.assertEqual(response["ranking"], "score_desc")
+            self.assertEqual(response["results"][0]["file"], "Needle Guide.md")
+            self.assertEqual(response["results"][1]["file"], "Heading Note.md")
+            self.assertEqual(response["results"][1]["match_context"], "heading")
+            scores = [item["score"] for item in response["results"]]
+            self.assertEqual(scores, sorted(scores, reverse=True))
+
+    def test_search_vault_matches_frontmatter_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            (vault_path / "Kubernetes.md").write_text(
+                "---\naliases: [k8s, kube]\n---\n\n# Kubernetes\nContainer orchestration.\n",
+                encoding="utf-8",
+            )
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path), \
+                 patch.object(server, "IGNORED_FOLDERS", []):
+                response = json.loads(server.search_vault("k8s"))
+
+            self.assertTrue(response["ok"])
+            self.assertEqual(response["matched_file_count"], 1)
+            self.assertEqual(response["results"][0]["file"], "Kubernetes.md")
+            # The aliases frontmatter line itself matches, so this counts as a
+            # content match too — the alias bonus must still lift the score.
+            self.assertEqual(response["results"][0]["match_type"], "both")
+            self.assertGreaterEqual(response["results"][0]["score"], 8)
+
+    def test_mark_reviewed_initializes_and_grows_interval(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            note_path = vault_path / "Topic.md"
+            note_path.write_text("---\ndecay: fast\n---\n\n# Topic\nBody.\n", encoding="utf-8")
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path):
+                first = json.loads(server.mark_reviewed("Topic", outcome="solid"))
+                second = json.loads(server.mark_reviewed("Topic", outcome="solid"))
+                shaky = json.loads(server.mark_reviewed("Topic", outcome="shaky"))
+                invalid = json.loads(server.mark_reviewed("Topic", outcome="great"))
+
+            self.assertTrue(first["ok"])
+            self.assertEqual(first["previous_interval_days"], 7)
+            self.assertEqual(first["review_interval_days"], 14)
+            self.assertEqual(second["review_interval_days"], 28)
+            self.assertEqual(shaky["review_interval_days"], 11)
+            self.assertEqual(shaky["review_count"], 3)
+            self.assertFalse(invalid["ok"])
+            updated = note_path.read_text(encoding="utf-8")
+            self.assertIn("review_interval_days: 11\n", updated)
+            self.assertIn("review_count: 3\n", updated)
+
+    def test_list_due_notes_lists_only_overdue_scheduled_notes(self):
+        from datetime import date
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            (vault_path / "Overdue.md").write_text(
+                "---\nlast_reviewed: 2020-01-01\nreview_interval_days: 30\n---\n\n# Overdue\n",
+                encoding="utf-8",
+            )
+            (vault_path / "Fresh.md").write_text(
+                f"---\nlast_reviewed: {date.today().isoformat()}\nreview_interval_days: 30\n---\n\n# Fresh\n",
+                encoding="utf-8",
+            )
+            (vault_path / "Unscheduled.md").write_text("# Unscheduled\n", encoding="utf-8")
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path), \
+                 patch.object(server, "IGNORED_FOLDERS", []):
+                response = json.loads(server.list_due_notes())
+                with_unscheduled = json.loads(server.list_due_notes(include_unscheduled=True))
+
+            self.assertTrue(response["ok"])
+            self.assertEqual(response["scheduled_note_count"], 2)
+            self.assertEqual(response["due_count"], 1)
+            self.assertEqual(response["due_notes"][0]["file"], "Overdue.md")
+            self.assertEqual(with_unscheduled["unscheduled_count"], 1)
+            self.assertEqual(with_unscheduled["unscheduled_notes"][0]["file"], "Unscheduled.md")
+
+    def test_get_review_prompt_withholds_note_body(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            (vault_path / "Quiz.md").write_text(
+                "---\ndecay: normal\n---\n\n# Quiz\n\n## Core Concept\nSecretBodyDetail must stay hidden.\n",
+                encoding="utf-8",
+            )
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path), \
+                 patch.object(server, "privacy_rules", []):
+                raw = server.get_review_prompt("Quiz")
+                response = json.loads(raw)
+
+            self.assertTrue(response["ok"])
+            self.assertIn("## Core Concept", response["outline"])
+            self.assertNotIn("SecretBodyDetail", raw)
+            self.assertIn("mark_reviewed", response["instructions"])
+            self.assertTrue(response["review"]["scheduled"])
+
+    def test_get_vault_health_reports_orphans_dead_links_and_hubs(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            (vault_path / "Hub.md").write_text("# Hub\n\n## TL;DR\nCore.\n", encoding="utf-8")
+            (vault_path / "Linker.md").write_text(
+                "# Linker\nSee [[Hub]] and [[Missing Note]].\n", encoding="utf-8"
+            )
+            (vault_path / "Orphan.md").write_text("Just text, no links, no headings.\n", encoding="utf-8")
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path), \
+                 patch.object(server, "IGNORED_FOLDERS", []):
+                response = json.loads(server.get_vault_health())
+
+            self.assertTrue(response["ok"])
+            self.assertEqual(response["note_count"], 3)
+            self.assertEqual(response["links"]["dead_link_count"], 1)
+            self.assertEqual(response["links"]["dead_links"][0]["target"], "Missing Note")
+            self.assertIn("Orphan.md", response["links"]["orphans"])
+            self.assertEqual(response["links"]["top_hubs"][0]["file"], "Hub.md")
+            self.assertIn("Orphan.md", response["structure"]["notes_without_headings"])
+            self.assertIn("Linker.md", response["structure"]["notes_missing_tldr"])
+
+    def test_write_note_suggests_link_candidates_for_new_content(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vault_path = Path(tmp_dir)
+            tracker = FakeTracker()
+            (vault_path / "Alpha Project.md").write_text("# Alpha Project\n", encoding="utf-8")
+
+            with patch.object(server, "TRACKER", tracker), \
+                 patch.object(server, "VAULT_PATH", vault_path), \
+                 patch.object(server, "IGNORED_FOLDERS", []):
+                response = json.loads(
+                    server.write_note(
+                        "New Note",
+                        "# New Note\n\nThis relates to Alpha Project and [[Already Linked]].\n",
+                    )
+                )
+
+            self.assertTrue(response["ok"])
+            titles = [entry["title"] for entry in response["link_candidates"]]
+            self.assertIn("Alpha Project", titles)
+            self.assertNotIn("Already Linked", titles)
+
+
 class MaskingPolicyTests(unittest.TestCase):
     def test_masking_mode_is_detected_in_crlf_frontmatter(self):
         from obsidian_mcp.privacy import get_masking_mode

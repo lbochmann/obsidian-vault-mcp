@@ -6,7 +6,7 @@ import shutil
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
@@ -17,9 +17,25 @@ logger = logging.getLogger("obsidian-mcp")
 
 from obsidian_mcp import privacy
 from obsidian_mcp.config import load_runtime_config
+from obsidian_mcp.knowledge import (
+    ALIAS_MATCH_SCORE,
+    BODY_LINE_SCORE,
+    FILENAME_MATCH_SCORE,
+    HEADING_LINE_SCORE,
+    LINE_SCORE_SUM_CAP,
+    VALID_REVIEW_OUTCOMES,
+    build_vault_health,
+    next_review_interval,
+    parse_frontmatter_aliases,
+    parse_frontmatter_date,
+    parse_frontmatter_int,
+    review_state,
+    suggest_link_candidates,
+)
 from obsidian_mcp.markdown import (
     append_markdown_block,
     collect_available_headings,
+    collect_heading_entries,
     extract_frontmatter,
     find_section_bounds,
     join_markdown_parts,
@@ -106,6 +122,7 @@ def serialized(fn):
             return fn(*args, **kwargs)
 
     return wrapper
+
 
 TRACKER = TokenTracker.from_config(
     config=config,
@@ -458,38 +475,62 @@ def search_vault(
                 continue
 
             filename_matched = include_filenames and query in rel_path_lower
+            alias_matched = any(
+                query in alias
+                for alias in parse_frontmatter_aliases(extract_frontmatter(content).get("aliases", ""))
+            )
             content_matches = []
             file_masking_mode = None
+            heading_indices = None
+            line_score_sum = 0
 
             for i, line in enumerate(lines):
                 if query in line.lower():
                     if file_masking_mode is None:
                         file_masking_mode = effective_masking_mode(content, rel_path)
+                    if heading_indices is None:
+                        heading_indices = {entry["index"] for entry in collect_heading_entries(lines)}
+                    line_score = HEADING_LINE_SCORE if i in heading_indices else BODY_LINE_SCORE
+                    line_score_sum += line_score
                     snippet_masked, start_line, end_line = build_search_snippet(lines, i, context_lines, file_masking_mode)
                     content_matches.append(
                         {
                             "file": rel_path,
-                            "match_type": "both" if filename_matched else "content",
+                            "match_type": "both" if (filename_matched or alias_matched) else "content",
+                            "match_context": "heading" if line_score == HEADING_LINE_SCORE else "body",
                             "line": i + 1,
                             "line_range": [start_line, end_line],
                             "snippet_markdown": snippet_masked,
+                            "_line_score": line_score,
                         }
                     )
 
-            if filename_matched or content_matches:
+            if filename_matched or alias_matched or content_matches:
                 matched_file_count += 1
                 baseline_result_tokens += TRACKER.count_tokens(content)
 
+            # Rank by retrieval-cue strength: title and alias hits beat heading hits
+            # beat body mentions; the capped term-frequency sum breaks ties.
+            file_score = (
+                (FILENAME_MATCH_SCORE if filename_matched else 0)
+                + (ALIAS_MATCH_SCORE if alias_matched else 0)
+                + min(line_score_sum, LINE_SCORE_SUM_CAP)
+            )
+
             if content_matches:
+                for match_entry in content_matches:
+                    match_entry["score"] = file_score + match_entry.pop("_line_score")
                 results.extend(content_matches)
-            elif filename_matched:
+            elif filename_matched or alias_matched:
                 results.append(
                     {
                         "file": rel_path,
-                        "match_type": "filename",
+                        "match_type": "filename" if filename_matched else "alias",
+                        "match_context": None,
                         "line": None,
                         "line_range": None,
                         "snippet_markdown": None,
+                        "score": file_score,
                     }
                 )
         except Exception as exc:
@@ -548,8 +589,10 @@ def search_vault(
             baseline_result_tokens=0,
         )
 
+    results.sort(key=lambda item: (-item["score"], item["file"], item["line"] or 0))
     truncated_results = results[:max_results]
     result = base_payload | {
+        "ranking": "score_desc",
         "matched_file_count": matched_file_count,
         "result_count": len(truncated_results),
         "total_result_count": len(results),
@@ -1061,11 +1104,12 @@ def update_frontmatter(filepath: str, updates: dict) -> str:
 
 @mcp.tool()
 @serialized
-def write_note(filepath: str, content: str, mode: str = "create_only") -> str:
+def write_note(filepath: str, content: str, mode: str = "create_only", suggest_links: bool = True) -> str:
     """Creates a new Markdown note (default mode: create_only). Pass mode='overwrite' only for an
     intentional whole-file replacement, or mode='append' to add to the end. For modifying existing
     notes, prefer the surgical tools (append_to_note, insert_after_heading, replace_section,
-    update_frontmatter)."""
+    update_frontmatter). The response includes link_candidates: existing note titles mentioned in
+    the new content that are not yet [[wikilinks]] — offer these connections to the user."""
     started_at = time.perf_counter()
     filepath, target_file = resolve_markdown_target(filepath)
     normalized_mode = mode.strip().lower()
@@ -1120,6 +1164,15 @@ def write_note(filepath: str, content: str, mode: str = "create_only") -> str:
     backup_path = create_backup(target_file) if existed_before else None
     write_text_file(target_file, final_content)
 
+    # Surface unlinked title mentions right at write time so connections can be added
+    # while the note is being encoded, not months later during cleanup.
+    link_candidates = []
+    if suggest_links and content.strip():
+        try:
+            link_candidates = suggest_link_candidates(VAULT_PATH, IGNORED_FOLDERS, content, filepath)
+        except Exception as exc:
+            logger.warning("Link candidate suggestion failed for '%s': %s", filepath, exc)
+
     return finalize_tracked_call(
         "tool",
         "write_note",
@@ -1133,8 +1186,9 @@ def write_note(filepath: str, content: str, mode: str = "create_only") -> str:
             "created": not existed_before,
             "content_chars": len(content),
             "backup_path": backup_path,
+            "link_candidates": link_candidates,
         },
-        meta=meta,
+        meta=meta | {"link_candidate_count": len(link_candidates)},
     )
 
 
@@ -1587,6 +1641,297 @@ def find_unlinked_mentions(
     )
 
 
+@mcp.tool()
+@serialized
+def list_due_notes(
+    filepath_filter: str = "",
+    filepath_filter_mode: str = "prefix",
+    limit: int = 30,
+    include_unscheduled: bool = False,
+) -> str:
+    """Lists notes whose spaced-repetition review is due. A note is scheduled once its
+    frontmatter carries last_reviewed, review_interval_days, or a decay class
+    (fast=7d, normal=14d, slow=45d base interval). Use mark_reviewed after each review."""
+    started_at = time.perf_counter()
+    normalized_limit = min(max(limit, 1), 100)
+    filepath_filter_normalized = normalize_filepath_filter(filepath_filter)
+    normalized_filter_mode = normalize_filepath_filter_mode(filepath_filter_mode)
+    today = datetime.now().date()
+
+    due_notes = []
+    unscheduled_notes = []
+    scheduled_count = 0
+    scanned_file_count = 0
+    scan_errors = []
+    scan_error_count = 0
+    max_scan_errors = 5
+
+    for rel_path, file_path in iter_markdown_files(VAULT_PATH, IGNORED_FOLDERS):
+        if not filepath_matches_filter(rel_path, filepath_filter_normalized, normalized_filter_mode):
+            continue
+
+        scanned_file_count += 1
+        try:
+            content = read_text_file(file_path)
+            frontmatter = extract_frontmatter(content)
+            fallback_date = parse_frontmatter_date(frontmatter.get("updated"))
+            if fallback_date is None:
+                fallback_date = datetime.fromtimestamp(os.path.getmtime(file_path)).date()
+        except Exception as exc:
+            scan_error_count += 1
+            if len(scan_errors) < max_scan_errors:
+                scan_errors.append({"file": rel_path, "error_type": type(exc).__name__})
+            continue
+
+        state = review_state(frontmatter, fallback_date, today)
+        if state["scheduled"]:
+            scheduled_count += 1
+            if state["overdue_days"] is not None and state["overdue_days"] >= 0:
+                due_notes.append(
+                    {
+                        "file": rel_path,
+                        "last_reviewed": state["last_reviewed"].isoformat() if state["last_reviewed"] else None,
+                        "review_interval_days": state["interval_days"],
+                        "decay": state["decay"],
+                        "due_date": state["due_date"].isoformat(),
+                        "overdue_days": state["overdue_days"],
+                    }
+                )
+        elif include_unscheduled:
+            unscheduled_notes.append({"file": rel_path})
+
+    due_notes.sort(key=lambda item: (-item["overdue_days"], item["file"]))
+    truncated_due = due_notes[:normalized_limit]
+    truncated_unscheduled = unscheduled_notes[:normalized_limit]
+    response_payload = {
+        "ok": True,
+        "today": today.isoformat(),
+        "filepath_filter": filepath_filter_normalized or None,
+        "filepath_filter_mode": normalized_filter_mode,
+        "scanned_file_count": scanned_file_count,
+        "scheduled_note_count": scheduled_count,
+        "due_count": len(due_notes),
+        "due_truncated": len(due_notes) > len(truncated_due),
+        "due_notes": truncated_due,
+        "unscheduled_count": len(unscheduled_notes) if include_unscheduled else None,
+        "unscheduled_notes": truncated_unscheduled if include_unscheduled else [],
+        "scan_error_count": scan_error_count,
+        "scan_errors": scan_errors,
+    }
+    return finalize_tracked_call(
+        "tool",
+        "list_due_notes",
+        started_at,
+        {
+            "filepath_filter": filepath_filter,
+            "filepath_filter_mode": filepath_filter_mode,
+            "limit": limit,
+            "include_unscheduled": include_unscheduled,
+        },
+        response_payload,
+        meta={
+            "scanned_file_count": scanned_file_count,
+            "scheduled_note_count": scheduled_count,
+            "due_count": len(due_notes),
+            "include_unscheduled": include_unscheduled,
+            "scan_error_count": scan_error_count,
+        },
+    )
+
+
+@mcp.tool()
+@serialized
+def mark_reviewed(filepath: str, outcome: str = "solid") -> str:
+    """Records a completed review of a note and reschedules it with an expanding interval.
+    outcome='solid' (user recalled the content well) doubles the interval; outcome='shaky'
+    (recall failed or was incomplete) shrinks it so the note comes back sooner."""
+    started_at = time.perf_counter()
+    filepath, target_file = resolve_markdown_target(filepath)
+    normalized_outcome = outcome.strip().lower()
+    request_args = {"filepath": filepath, "outcome": outcome}
+    meta = {"filepath_ref": TRACKER.path_ref(filepath), "outcome": normalized_outcome}
+
+    if normalized_outcome not in VALID_REVIEW_OUTCOMES:
+        return tracked_error(
+            "tool",
+            "mark_reviewed",
+            started_at,
+            request_args,
+            {
+                "ok": False,
+                "error": f"Invalid outcome '{outcome}'. Valid values: {sorted(VALID_REVIEW_OUTCOMES)}.",
+            },
+            meta=meta,
+        )
+
+    if not is_safe_path(filepath) or not target_file.exists():
+        return tracked_error(
+            "tool",
+            "mark_reviewed",
+            started_at,
+            request_args,
+            {"ok": False, "error": f"File '{filepath}' not found or invalid path."},
+            meta=meta,
+        )
+
+    today = datetime.now().date()
+    existing_content = read_text_file(target_file)
+    frontmatter = extract_frontmatter(existing_content)
+    state = review_state(frontmatter, None, today)
+    new_interval = next_review_interval(state["interval_days"], normalized_outcome)
+    review_count = (parse_frontmatter_int(frontmatter.get("review_count")) or 0) + 1
+
+    updates = {
+        "last_reviewed": today.isoformat(),
+        "review_interval_days": new_interval,
+        "review_count": review_count,
+    }
+    try:
+        updated_content = update_frontmatter_content(existing_content, updates)
+    except ValueError as exc:
+        return tracked_error(
+            "tool",
+            "mark_reviewed",
+            started_at,
+            request_args,
+            {"ok": False, "error": str(exc)},
+            meta=meta,
+        )
+
+    backup_path = create_backup(target_file)
+    write_text_file(target_file, updated_content)
+
+    next_due = today + timedelta(days=new_interval)
+    return finalize_tracked_call(
+        "tool",
+        "mark_reviewed",
+        started_at,
+        request_args,
+        {
+            "ok": True,
+            "filepath": filepath,
+            "operation": "mark_reviewed",
+            "outcome": normalized_outcome,
+            "last_reviewed": today.isoformat(),
+            "previous_interval_days": state["interval_days"],
+            "review_interval_days": new_interval,
+            "review_count": review_count,
+            "next_due": next_due.isoformat(),
+            "backup_path": backup_path,
+        },
+        meta=meta | {
+            "previous_interval_days": state["interval_days"],
+            "review_interval_days": new_interval,
+            "review_count": review_count,
+        },
+    )
+
+
+@mcp.tool()
+@serialized
+def get_review_prompt(filepath: str) -> str:
+    """Returns an active-recall scaffold for reviewing a note: outline and metadata only.
+    The note body is deliberately withheld — quiz the user from the outline FIRST, then
+    reveal sections with read_note_section, and finally record the result via mark_reviewed."""
+    started_at = time.perf_counter()
+    filepath, target_file = resolve_markdown_target(filepath)
+    meta = {"filepath_ref": TRACKER.path_ref(filepath)}
+
+    if not is_safe_path(filepath) or not target_file.exists():
+        return tracked_error(
+            "tool",
+            "get_review_prompt",
+            started_at,
+            {"filepath": filepath},
+            {"ok": False, "error": f"File '{filepath}' not found."},
+            meta=meta,
+        )
+
+    content = read_text_file(target_file)
+    lines = content.splitlines(keepends=True)
+    masking_mode = effective_masking_mode(content, filepath)
+    outline = collect_available_headings(lines)
+    frontmatter = extract_frontmatter(content)
+    today = datetime.now().date()
+    state = review_state(frontmatter, parse_frontmatter_date(frontmatter.get("updated")), today)
+
+    # Headings are short fragments where NLP NER produces false positives, so the outline
+    # only gets the regex layer unless the note explicitly requires full masking.
+    outline_text = "\n".join(outline)
+    if masking_mode == "required":
+        outline_text = apply_deep_masking(outline_text, masking_mode="required")
+    elif masking_mode != "clear":
+        outline_text = apply_masking(outline_text)
+    masked_outline = outline_text.splitlines() if outline_text else []
+
+    response_payload = {
+        "ok": True,
+        "filepath": filepath,
+        "outline": masked_outline,
+        "header_count": len(outline),
+        "tags": frontmatter.get("tags"),
+        "updated": frontmatter.get("updated"),
+        "review": {
+            "scheduled": state["scheduled"],
+            "last_reviewed": state["last_reviewed"].isoformat() if state["last_reviewed"] else None,
+            "review_interval_days": state["interval_days"],
+            "decay": state["decay"],
+            "due_date": state["due_date"].isoformat() if state["due_date"] else None,
+            "overdue_days": state["overdue_days"],
+        },
+        "instructions": (
+            "Active-recall protocol (testing effect): the note body was deliberately withheld. "
+            "1) Using only the outline, ask the user to recall what they know about each section — do NOT reveal content yet. "
+            "2) After the user has answered, reveal the relevant section with read_note_section and give corrective feedback. "
+            "3) Ask the user to self-assess, then call mark_reviewed with outcome='solid' or outcome='shaky'."
+        ),
+    }
+    return finalize_tracked_call(
+        "tool",
+        "get_review_prompt",
+        started_at,
+        {"filepath": filepath},
+        response_payload,
+        meta=meta | {
+            "header_count": len(outline),
+            "masking_mode": masking_mode,
+            "review_scheduled": state["scheduled"],
+            "baseline_strategy": "full_note_raw",
+        },
+        baseline_result_tokens=TRACKER.count_tokens(content),
+    )
+
+
+@mcp.tool()
+@serialized
+def get_vault_health(max_items: int = 15) -> str:
+    """Returns a deterministic knowledge-graph health report: orphan notes, dead wikilinks,
+    hub notes, structural gaps (missing headings/TL;DR/sources), and the review backlog."""
+    started_at = time.perf_counter()
+    normalized_max_items = min(max(max_items, 1), 50)
+    health = build_vault_health(
+        VAULT_PATH,
+        IGNORED_FOLDERS,
+        today=datetime.now().date(),
+        max_items=normalized_max_items,
+    )
+    response_payload = {"ok": True, "max_items": normalized_max_items, **health}
+    return finalize_tracked_call(
+        "tool",
+        "get_vault_health",
+        started_at,
+        {"max_items": max_items},
+        response_payload,
+        meta={
+            "note_count": health["note_count"],
+            "orphan_count": health["links"]["orphan_count"],
+            "dead_link_count": health["links"]["dead_link_count"],
+            "due_note_count": health["review"]["due_note_count"],
+            "scan_error_count": health["scan_error_count"],
+        },
+    )
+
+
 @mcp.prompt()
 @serialized
 def note_format() -> str:
@@ -1603,6 +1948,7 @@ def note_format() -> str:
             f"CRITICAL INSTRUCTION 3: You MUST structure the note semantically using H2 ('##') blocks for entirely new sections. This strict hierarchy allows the LLM to navigate the note via 'read_note_section' later without consuming massive token limits.\n\n"
             f"CRITICAL INSTRUCTION 4: You MUST set the 'mcp_masking' frontmatter field thoughtfully. Use 'balanced' for most notes, 'clear' for notes that should be returned unmasked, and 'required' for clearly sensitive people, finance, or contract content.\n\n"
             f"CRITICAL INSTRUCTION 5: Prefer multiple small H3 subsections over large monolithic sections. If one subsection grows beyond roughly 20-30 lines, split it into another H3 with a precise title so retrieval stays token-efficient.\n\n"
+            f"CRITICAL INSTRUCTION 6: Set the 'decay' frontmatter field to how fast this knowledge goes stale: 'fast' for volatile facts (pricing, versions, product features), 'normal' for most topics, 'slow' for stable fundamentals (math, protocols, concepts). It drives the spaced-review scheduler (list_due_notes/mark_reviewed).\n\n"
             f"Current Date for Frontmatter: {datetime.now().strftime('%Y-%m-%d')}"
         )
         return finalize_tracked_call(

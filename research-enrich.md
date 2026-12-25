@@ -114,6 +114,23 @@ After external research, run a second vault pass:
 
 Do not automatically create stub notes. Suggest them; let the user decide.
 
+### Phase 4.5 — Human Synthesis (Learn Mode, default)
+
+Research findings are **raw material for the user's thinking**, not finished prose.
+Unless the user has explicitly requested Auto Mode ("auto mode", "schreib einfach")
+or the content is purely archival:
+
+1. Present the verified findings as a compact raw-material block: bullet facts with
+   their source markers, notable disagreements between sources, and open questions.
+2. Ask the user for their own synthesis in one focused question, e.g.:
+   *"Was ist für dich die Kernaussage aus diesen Punkten — 2-3 Sätze in deinen Worten?"*
+3. Use the user's formulation as the backbone of the enrichment (TL;DR / lead
+   paragraph). Correct factual errors openly, keep their phrasing everywhere else.
+4. Only then continue to Phase 5 and write the note.
+
+This step exists because self-generated summaries are retained far better than read
+ones (generation effect). Skipping it silently defeats the purpose of the vault.
+
 ### Phase 5 — Write the Enrichment
 
 Construct the enrichment block following the obsidian-analyst Note Writing Protocol,
